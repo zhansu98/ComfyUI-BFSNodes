@@ -24,6 +24,7 @@ function shotCard(c, s, i) {
       s.color_guide ? bdg(`🎨 ${1 + s.regions.length}`, "on", [s.color_guide_picture, ...s.regions.map(r => r.picture)]
         .map(k => `Picture ${k} · ${markName(pictureColor(c.plan, k))}`).join("\n") + ` · opacity ${s.color_guide_opacity ?? 0.35}`) : null,
       s.target ? bdg("🧑 target", "on", s.target) : null,
+      s.lora_strength != null ? bdg("🎚 " + Number(s.lora_strength).toFixed(2), "on", "LoRA strength for this shot only (BFS Shot LoRA Strength node)") : null,
       i > 0 && s.chain !== "off" ? bdg("⛓", "on", s.chain === "history" ? `continues the previous shot's last ${s.chainHistory} frames (history)` : s.chain === "head" ? `starts with the previous shot's last ${Math.min(s.chainHistory, 39)} frames, kept as they are (head)` : `continues from the previous shot's ${s.chainFrame} frame as ${s.chain}`) : null,
       { ok: bdg("💾", "on", "stored and up to date: the next Queue does not generate it again (Run tab → Stored shots to redo it)"),
         run: bdg("⏳", "", "not stored yet, or its settings changed: the next Queue generates it") }[c.cacheOf(s)] || null,
@@ -330,6 +331,20 @@ function editor(c, cur) {
       : "uses a frame of the PREVIOUS shot's result (queue loop, or auto loop with BFS Shot H3 Duet)"),
   ]), { open: cur.chain !== "off", sub: cur.chain !== "off" ? cur.chain : "off" });
 
+  // this shot's own strength for one LoRA (the node BFS Shot LoRA Strength applies it); empty = the loader's
+  const ownLora = cur.lora_strength != null;
+  const lora = section("LoRA strength", [
+    h("div", { class: "row", title: "Strength of one LoRA for this shot only (0 to 2). It needs a BFS Shot LoRA Strength node after your LoRA loaders, with that LoRA picked and the shots connected: the node changes only that LoRA, only for shots that have a value here. Empty = the strength on the LoRA's own loader. Changing it renders this shot again, and the shots that continue from it; no other stored shot. Not the Mask opacity of Mask only shots." }, [
+      h("input", { type: "number", min: 0, max: 2, step: 0.05, style: "width:90px", placeholder: "the loader's",
+        value: ownLora ? cur.lora_strength : "", onChange: e => c.setLoraStrength(i, e.target.value) }),
+      h("button", { disabled: !ownLora, onClick: () => c.setLoraStrength(i, "") }, "✕ use the loader's"),
+      hint(ownLora ? "Only this shot: BFS Shot LoRA Strength gives its LoRA this strength; every other shot keeps the loader's."
+        : "This shot uses the strength set on the LoRA's own loader node."),
+    ]),
+    ownLora && c.loraNodes.value === 0 ? hint("⚠ No BFS Shot LoRA Strength node in this workflow: this value does nothing yet. Add the node after your LoRA loaders (📖 Guide: One LoRA strength per shot).",
+      "display:block;margin-top:4px;color:var(--warn,#d97706)") : null,
+  ], { open: ownLora, sub: ownLora ? Number(cur.lora_strength).toFixed(2) : "the loader's" });
+
   const copy = section("Copy to other shots", [
     h("div", { class: "copy" }, Object.entries(COPY_FIELDS).map(([f, label]) =>
       check(copyOpts[f], v => { copyOpts[f] = v; }, label, {
@@ -347,7 +362,7 @@ function editor(c, cur) {
     ]),
   ], { open: false, sub: Object.entries(COPY_FIELDS).filter(([f]) => copyOpts[f]).map(([, l]) => l).join(", ") });
 
-  return h("div", { class: "card" }, [head, problems, refPrompt, who, cont, copy]);
+  return h("div", { class: "card" }, [head, problems, refPrompt, who, cont, lora, copy]);
 }
 
 export function shotsTab(c) {

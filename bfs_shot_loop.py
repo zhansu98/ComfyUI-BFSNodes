@@ -25,6 +25,7 @@ import os
 import subprocess
 import threading
 import time
+import uuid
 from typing import Any
 
 import numpy as np
@@ -538,6 +539,26 @@ def shot_refs(shot: dict) -> list:
     return [r for r in refs if r is not None]
 
 
+# One LoRA strength per shot (1.128.0): plan.segs[i].lora_strength, applied by the node BFS Shot LoRA Strength. Not
+# the seg's "strength", which is the Mask opacity of a Mask only shot.
+LORA_NODE = "BFSShotLoraStrength"
+LORA_STRENGTH_RANGE = (0.0, 2.0)
+
+
+def shot_lora_strength(value) -> float | None:
+    """A shot's own LoRA strength as the plan gives it -> a number in range, or None when the shot has none (it then
+    uses the strength on the LoRA's loader)."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        x = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(x):
+        return None
+    return round(min(LORA_STRENGTH_RANGE[1], max(LORA_STRENGTH_RANGE[0], x)), 3)
+
+
 def resolve_plan(plan: dict, analysis: dict, path: str | None = None) -> list[dict]:
     """Shots for this plan: the boundaries edited in the panel, or an automatic split."""
     fps = float(analysis["fps"])
@@ -582,6 +603,9 @@ def resolve_plan(plan: dict, analysis: dict, path: str | None = None) -> list[di
         s["color_guide_key2"] = int(m.get("color_guide_key2") or 0)
         s["color_guide_opacity"] = min(0.8, max(0.05, float(m.get("color_guide_opacity") or 0.35)))
         s["strength"] = min(1.0, max(0.05, float(m.get("strength") or 1.0)))
+        own = shot_lora_strength(m.get("lora_strength"))
+        if own is not None:   # the key only when set: a shot without it keeps the signature it was stored with
+            s["lora_strength"] = own
         s["mask"] = m.get("mask") or {}
         s["target"] = m.get("target") or ""
         s["look_note"] = str(m.get("look_note") or "")   # the user's note about this shot's source (Auto prompt)
@@ -4053,9 +4077,10 @@ def run_dir(run_id: str, create: bool = True) -> str:
 
 # ---------------------------------------------------------------------------- shot cache (signatures, redo)
 # look_note (the note for Auto prompt's looks at the source) only changes prompts written later: a stored shot counts
-# its written prompt's text, never the note
+# its written prompt's text, never the note. lora_strength (the shot's own LoRA strength) counts by its own rule
+# in shot_signature: only when a BFS Shot LoRA Strength node applies it
 _SIG_SKIP = ("stats", "people", "main", "cast_skip", "skip_reason", "run", "enabled", "force", "refs",
-             "color_guide_marks", "look_note")
+             "color_guide_marks", "look_note", "lora_strength")
 _SIG_PLAN = ("grid", "fps", "megapixels", "generation_size_mode", "custom_width", "custom_height", "multiple",
              "global_prompt", "global_ref", "global_ref2", "global_color_guide_ref1", "global_color_guide_ref2",
              "mask_cfg", "vlm_cfg", "ref_details", "audio_mode", "mask_video")
@@ -4068,11 +4093,12 @@ def _tensor_sig(t) -> str:
     return hashlib.sha1(str(tuple(x.shape)).encode() + x[:, ::8, ::8].float().contiguous().numpy().tobytes()).hexdigest()[:12]
 
 
-def shot_signature(plan: dict, seg: dict, head: int, extra: dict) -> str:
+def shot_signature(plan: dict, seg: dict, head: int, extra: dict, lora=None) -> str:
     """What a stored shot was made from: its own settings (range, prompt, references, mask, crop, continuity...), the
     plan's shared ones (size, grid, global prompt / references), the node inputs (references and prompt connected to
     the planner) and, in extra["render"], what renders it (render_fingerprint: model, LoRAs, seed, sampler,
-    conditioning settings)."""
+    conditioning settings). lora: where the BFS Shot LoRA Strength nodes of the workflow act (lora_readers); the
+    shot's own LoRA strength counts only with them, as only they apply it."""
     doc = {"s": {k: v for k, v in seg.items() if k not in _SIG_SKIP}, "head": int(head),
            "g": {k: plan.get(k) for k in _SIG_PLAN}, "x": extra}
     # pictures 3+ and per-picture descriptions only count when used: shots stored before them keep their signature
@@ -4080,6 +4106,8 @@ def shot_signature(plan: dict, seg: dict, head: int, extra: dict) -> str:
         doc["s"]["refs_more"] = seg["refs"][2:]
     if seg.get("color_guide"):
         doc["s"]["color_guide_marks"] = seg.get("color_guide_marks")
+    if seg.get("lora_strength") is not None and lora:
+        doc["s"]["lora_strength"] = [seg["lora_strength"], list(lora)]
     if len(plan.get("global_refs") or []) > 2:
         doc["g"]["global_refs_more"] = plan["global_refs"][2:]
     for k in ("picture_details", "picture_cfg"):
@@ -4103,39 +4131,114 @@ def shot_signature(plan: dict, seg: dict, head: int, extra: dict) -> str:
     return hashlib.sha1(json.dumps(doc, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
-def render_fingerprint(graph: dict | None, planner_id=None) -> str:
-    """What renders the shots, read from the queued workflow: every node upstream of BFS Shot Join's `images` (model
-    and LoRA loaders, sampler, seed, conditioning settings), with links reduced to the class of the node they come
-    from. The planner and its unpack are left out (the shot signature covers them), and so is the join itself, so its
-    crossfade or comparison never count as a change, while a new LoRA, strength or seed does ("" without a join)."""
+def _is_link(v) -> bool:
+    return isinstance(v, list) and len(v) == 2 and isinstance(v[0], (str, int)) and isinstance(v[1], int)
+
+
+def _past_lora_nodes(graph: dict, v: list) -> tuple[list, list[str]]:
+    """A link that points at a BFS Shot LoRA Strength node -> the link on that node's `model` input, and the ids of the
+    nodes looked through (several when they are chained). The node is a pass-through: a shot without its own LoRA
+    strength gets the very model that comes in, so the workflow renders as if the node were not there."""
+    through: list[str] = []
+    while True:
+        k = str(v[0])
+        n = graph.get(k)
+        if not isinstance(n, dict) or n.get("class_type") != LORA_NODE or k in through:
+            return v, through
+        through.append(k)
+        model = (n.get("inputs") or {}).get("model")
+        if not _is_link(model):
+            return v, through
+        v = model
+
+
+def _lora_source(graph: dict, value, planner_id=None):
+    """What a BFS Shot LoRA Strength node's lora_name input says: the literal, or for a link the nodes it comes from,
+    each as ["@", class, output index, {its inputs}] without any node id (a node met again: its number in the order
+    of opening instead of its inputs). The planner, an Unpack and a missing node are named, not opened: the plan's
+    own keys count for a shot, not the planner's widget."""
+    opened: dict[str, int] = {}
+
+    def node(link):
+        k = str(link[0])
+        n = graph.get(k)
+        cls = n.get("class_type") if isinstance(n, dict) else None
+        head = ["@", cls, link[1]]
+        if not isinstance(n, dict) or k == str(planner_id) or cls in ("BFSShotPlanner", "BFSShotUnpack", LORA_NODE):
+            return head
+        if k in opened:
+            return head + [opened[k]]
+        opened[k] = len(opened)
+        ins = n.get("inputs") or {}
+        return head + [{name: node(ins[name]) if _is_link(ins[name]) else ins[name] for name in sorted(ins)}]
+
+    return node(value) if _is_link(value) else value
+
+
+def _render_walk(graph: dict | None, planner_id=None) -> tuple[dict, list[str]]:
+    """Every node upstream of BFS Shot Join's `images` (id -> [class, inputs], links reduced to the class of the node
+    they come from), and the readers: one record per link that was looked through BFS Shot LoRA Strength nodes,
+    {"at": [the node that takes the model, its input], "from": [the node the model comes from, its output], "lora":
+    [what each node looked through acts on (_lora_source)]}, as JSON, sorted. The id of a BFS Shot LoRA Strength node
+    is in no record, and no record is in the nodes."""
     if not isinstance(graph, dict):
-        return ""
+        return {}, []
     stack = []
     for n in graph.values():
         if isinstance(n, dict) and n.get("class_type") == "BFSShotJoin":
             src = (n.get("inputs") or {}).get("images")
             if isinstance(src, list) and src:
                 stack.append(str(src[0]))
-    seen, nodes = set(), {}
+    seen, nodes, links = set(), {}, []
     while stack:
         k = stack.pop()
         if k in seen or k not in graph or k == str(planner_id):
             continue
         seen.add(k)
         n = graph[k]
-        if n.get("class_type") in ("BFSShotPlanner", "BFSShotUnpack"):
+        if n.get("class_type") in ("BFSShotPlanner", "BFSShotUnpack", LORA_NODE):
             continue
         ins = {}
         for name, v in (n.get("inputs") or {}).items():
-            if isinstance(v, list) and len(v) == 2 and isinstance(v[0], (str, int)) and isinstance(v[1], int):
+            if _is_link(v):
+                v, through = _past_lora_nodes(graph, v)
+                if through:
+                    links.append((k, name, v, through))
                 stack.append(str(v[0]))
                 ins[name] = ["@", (graph.get(str(v[0])) or {}).get("class_type"), v[1]]
             else:
                 ins[name] = v
         nodes[k] = [n.get("class_type"), ins]
+    dump = lambda x: json.dumps(x, sort_keys=True, default=str)
+    readers = []
+    for k, name, v, through in links:
+        acts = {}
+        for t in through:
+            source = _lora_source(graph, (graph[t].get("inputs") or {}).get("lora_name"), planner_id)
+            acts[dump(source)] = source
+        readers.append(dump({"at": [k, name], "from": [str(v[0]), v[1]], "lora": [acts[j] for j in sorted(acts)]}))
+    return nodes, sorted(readers)
+
+
+def render_fingerprint(graph: dict | None, planner_id=None) -> str:
+    """What renders the shots, read from the queued workflow: every node upstream of BFS Shot Join's `images` (model
+    and LoRA loaders, sampler, seed, conditioning settings), with links reduced to the class of the node they come
+    from. The planner and its unpack are left out (the shot signature covers them), and so is the join itself, so its
+    crossfade or comparison never count as a change, while a new LoRA, strength or seed does ("" without a join).
+    BFS Shot LoRA Strength nodes are looked through (adding one changes nothing here): a shot's own LoRA strength
+    counts in that shot's signature (lora_readers)."""
+    nodes = _render_walk(graph, planner_id)[0]
     if not nodes:
         return ""
     return hashlib.sha1(json.dumps(nodes, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def lora_readers(graph: dict | None, planner_id=None) -> list[str]:
+    """Where a shot's own LoRA strength acts in the workflow: one record (JSON) per model link that goes through BFS
+    Shot LoRA Strength nodes on the way to BFS Shot Join (_render_walk). Moving a node, giving its model to other
+    nodes or changing its LoRA changes them, so the shots that have a value run again; a node deleted and added
+    again in the same place does not. Empty when no such node feeds the join: the value is then not used."""
+    return _render_walk(graph, planner_id)[1]
 
 
 def uses_previous(seg: dict) -> bool:
@@ -4480,7 +4583,12 @@ class BFSShotPlanner:
             extra = {"ref": "", "ref2": "", "prompt": prompt or "",
                      "mask": _tensor_sig(mask) if mask is not None else "", "size": [W, H],
                      "render": render_fingerprint(graph, node_id)}
-            sigs = [shot_signature(p, s, head_length(segs, i, p["grid"]), extra) for i, s in enumerate(segs)]
+            readers = lora_readers(graph, node_id)   # the BFS Shot LoRA Strength nodes that feed the join
+            sigs = [shot_signature(p, s, head_length(segs, i, p["grid"]), extra, readers) for i, s in enumerate(segs)]
+            own = [str(i + 1) for i, s in enumerate(segs) if s.get("lora_strength") is not None]
+            if own and not readers:
+                print(f"[BFS Shot Planner] own LoRA strength on shot{'s' if len(own) > 1 else ''} {', '.join(own)}, but "
+                      "no BFS Shot LoRA Strength node feeds BFS Shot Join: the value is not used", flush=True)
             st = run_state(rid)
             st["count"] = len(segs)
             st["cur"] = {"sigs": sigs, "prev": [bool(i > 0 and uses_previous(s)) for i, s in enumerate(segs)]}
@@ -4667,6 +4775,7 @@ class BFSShotPlanner:
                 "crop": crop, "full_frames": full_frames, "mask_src": mask_src,
                 "inpaint": bool(s.get("inpaint")), "inpaint_strength": float(s.get("strength") or 1.0),
                 "paste": bool(s.get("paste")), "paste_text": s.get("paste_text") or "",
+                "lora_strength": s.get("lora_strength"),   # its own LoRA strength (BFS Shot LoRA Strength), or None
                 "color_guide": bool(s.get("color_guide")),
                 "color_guide_color": str(s.get("color_guide_color") or "#00ff00"),
                 "color_guide_opacity": float(s.get("color_guide_opacity") or 0.35),
@@ -4717,7 +4826,8 @@ class BFSShotPlanner:
             lines.append(f"#{s['index'] + 1}: frames {s['start']}-{s['end'] - 1} ({s['length']} -> generate "
                          f"{s['gen_length']}{', the first ' + str(s['head']) + ' = previous end' if s.get('head') else ''})"
                          f"{' cut' if s['cut_before'] else ''}"
-                         f"{' ' + str(len(s['refs'])) + ' ref' + ('s' if len(s['refs']) > 1 else '') if s['refs'] else ''}")
+                         f"{' ' + str(len(s['refs'])) + ' ref' + ('s' if len(s['refs']) > 1 else '') if s['refs'] else ''}"
+                         f"{' LoRA ' + format(s['lora_strength'], 'g') if s.get('lora_strength') is not None else ''}")
         sp = {**SECOND_PASS_DEFAULTS, **(p.get("second_pass") or {})}
         UW, UH = second_pass_size(W, H, sp)
         if sp["enabled"]:
@@ -6701,6 +6811,166 @@ class BFSShowVideoFile:
         return {"ui": {"images": files, "animated": (True,)}}
 
 
+# ---------------------------------------------------------------------------- one LoRA strength per shot (1.128.0)
+# BFS Shot LoRA Strength sits after the LoRA loaders. ComfyUI keeps a loaded LoRA as entries (strength, patch,
+# strength_model, offset, function) in model.patches[key] (comfy/model_patcher.py add_patches); for a shot with its own
+# value the node returns a clone whose entries of ONE LoRA carry that value, and the model itself for every other shot.
+# Both caches are per process, not per node object (a recursive run makes a new node object for every shot), and hold
+# ids, paths, keys and numbers only: never a model or a tensor.
+_LORA_CACHE_MAX = 64
+_LORA_SITES: dict = {}   # (model.patches_uuid, file, mtime) -> ((key, index), ...): that LoRA's entries in model.patches
+_LORA_UUIDS: dict = {}   # (model.patches_uuid, file, mtime, strength) -> patches_uuid of the model with that strength
+_LORA_FORMAT = ("BFS Shot LoRA Strength: this ComfyUI keeps LoRA patches in another patch format than (strength, patch, "
+                "strength_model, offset, function); the node cannot set a shot's LoRA strength here")
+
+
+def _remembered(cache: dict, key, make):
+    if key not in cache:
+        while len(cache) >= _LORA_CACHE_MAX:
+            cache.pop(next(iter(cache)))
+        cache[key] = make()
+    return cache[key]
+
+
+def _lora_entry(e) -> bool:
+    return isinstance(e, tuple) and len(e) >= 5 and isinstance(e[0], (int, float)) and not isinstance(e[0], bool)
+
+
+def _same_patch(a, b) -> bool:
+    """Two patch values with the same content (the same LoRA file read twice gives equal tensors in other objects)."""
+    if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
+        return (isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and a.shape == b.shape
+                and a.dtype == b.dtype and bool(torch.equal(a, b.to(a.device))))
+    if hasattr(a, "weights") or hasattr(b, "weights"):   # ComfyUI's weight adapters (LoRA, LoHa...)
+        return type(a) is type(b) and _same_patch(a.weights, b.weights)
+    if isinstance(a, (tuple, list)) or isinstance(b, (tuple, list)):
+        return (isinstance(a, (tuple, list)) and isinstance(b, (tuple, list)) and len(a) == len(b)
+                and all(_same_patch(x, y) for x, y in zip(a, b)))
+    try:
+        return bool(a == b)
+    except Exception:
+        return False
+
+
+def lora_patch_sites(before: dict, after: dict) -> tuple[list, int, int]:
+    """Where a LoRA sits in a model's patches. `after` is `before` with that LoRA's file loaded once more: each entry
+    it added is looked for, by content and offset, among the entries the model already had. -> ([(key, index)], how
+    many added entries have no twin, how many have more than one). A site is an entry with exactly one twin. A
+    missing twin: that file is not (wholly) on the model. More than one: the same weights are there twice (the LoRA
+    loaded twice, a copy of it, another LoRA with the same layer) and nothing says which one is meant."""
+    sites, missing, twice = [], 0, 0
+    for key, entries in after.items():
+        old = before.get(key, [])
+        added = entries[len(old):]
+        if added and not all(_lora_entry(e) for e in list(old) + list(added)):
+            raise RuntimeError(_LORA_FORMAT)
+        for new in added:
+            hit = [i for i, e in enumerate(old) if _same_patch(e[3], new[3]) and _same_patch(e[1], new[1])]
+            missing += not hit
+            twice += len(hit) > 1
+            if len(hit) == 1:
+                sites.append((key, hit[0]))
+    return sites, missing, twice
+
+
+def with_lora_strength(model, sites, value: float, patches_uuid):
+    """A clone of the model in which the entries at `sites` have the strength `value` (the patches themselves are
+    shared, the model that came in is not touched), with `patches_uuid` as its patches id."""
+    out = model.clone()
+    for key, i in sites:
+        entries = out.patches.get(key)
+        if not isinstance(entries, list) or not 0 <= i < len(entries) or not _lora_entry(entries[i]):
+            raise RuntimeError(_LORA_FORMAT)
+        entries[i] = (float(value),) + tuple(entries[i][1:])
+    out.patches_uuid = patches_uuid
+    return out
+
+
+def _lora_file(lora_name: str) -> tuple[str, float]:
+    path = folder_paths.get_full_path_or_raise("loras", lora_name)
+    return path, os.path.getmtime(path)
+
+
+def _lora_probe(model, path: str) -> dict:
+    """The patches of the model with the LoRA file loaded once more, as ComfyUI's own loader does it (at strength 1)."""
+    import comfy.sd
+    import comfy.utils
+    lora = comfy.utils.load_torch_file(path, safe_load=True)
+    return comfy.sd.load_lora_for_models(model, None, lora, 1.0, 0)[0].patches
+
+
+class BFSShotLoraStrength:
+    """One LoRA strength per shot: a pass-through after the LoRA loaders."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "model": ("MODEL", {"tooltip": "The model with your LoRAs already loaded: connect this node after the last "
+                                           "LoRA loader, right before the guider / sampler (and the scheduler, when it "
+                                           "takes the model)."}),
+            "shot": ("BFS_SHOT", {"tooltip": "The shot (BFS Shot Planner, Unpack or Repack)."}),
+            "lora_name": (folder_paths.get_filename_list("loras"), {
+                "tooltip": "The LoRA whose strength a shot may set (Shots tab > LoRA strength). It must be loaded "
+                           "before this node by its normal loader: this node does not load it (it reads the file "
+                           "once, to find that LoRA on the model)."}),
+        }}
+
+    RETURN_TYPES = ("MODEL",)
+    RETURN_NAMES = ("model",)
+    FUNCTION = "apply"
+    CATEGORY = "BFS/shot loop"
+    DESCRIPTION = ("One LoRA strength per shot. Place it after your LoRA loaders and pick one of the LoRAs they load: a "
+                   "shot that has its own LoRA strength (planner, Shots tab) is rendered with that strength for this "
+                   "LoRA; every other shot gets the model unchanged, at the strength set on the LoRA's loader. Adding "
+                   "the node renders no stored shot again.")
+
+    def apply(self, model, shot, lora_name):
+        value = shot_lora_strength(shot.get("lora_strength")) if isinstance(shot, dict) else None
+        if value is None:   # the loader's own strength: the model as it came in, nothing read, nothing checked
+            return (model,)
+        n = int(shot.get("index") or 0) + 1
+        path, mtime = _lora_file(lora_name)
+        base = (model.patches_uuid, path, mtime)
+        sites = _LORA_SITES.get(base)
+        if sites is None:
+            probe = _lora_probe(model, path)
+            found, missing, twice = lora_patch_sites(model.patches, probe)
+            total = sum(max(0, len(v) - len(model.patches.get(k, []))) for k, v in probe.items())
+            if missing or not (found or twice):
+                raise ValueError(
+                    f"BFS Shot LoRA Strength: shot {n} has its own LoRA strength ({value:g}), but '{lora_name}' is not "
+                    f"on the model connected to this node (found {total - missing} of {total} weights). Connect the "
+                    f"node after that LoRA's loader (strength other than 0), pick the same file here, and leave the "
+                    f"LoRA unchanged by other nodes (block weights, LoRA Surgery, bypass loaders). If the file was "
+                    f"replaced on disk after its loader ran, make the loader read it again (restart ComfyUI).")
+            if twice:
+                raise ValueError(
+                    f"BFS Shot LoRA Strength: shot {n} has its own LoRA strength ({value:g}), but the weights of "
+                    f"'{lora_name}' are on the model connected to this node more than once ({twice} of {total} "
+                    f"weights), so this node cannot tell which loader's strength to change. Either the same LoRA is "
+                    f"loaded twice, or a copy of it is loaded under another file name, or another loaded LoRA "
+                    f"contains the same layers. Load these weights once, with the strength you want for the other "
+                    f"shots on that one loader, and queue again.")
+            sites = _remembered(_LORA_SITES, base, lambda: tuple(found))
+        for key, i in sites:
+            entries = model.patches.get(key)
+            if not isinstance(entries, list) or not 0 <= i < len(entries) or not _lora_entry(entries[i]):
+                raise RuntimeError(_LORA_FORMAT)
+        was = sorted({float(model.patches[key][i][0]) for key, i in sites})
+        if len(was) > 1:
+            raise ValueError(
+                f"BFS Shot LoRA Strength: shot {n} has its own LoRA strength ({value:g}), but '{lora_name}' is on the "
+                f"model at several strengths ({', '.join(format(x, 'g') for x in was[:4])}{', ...' if len(was) > 4 else ''}"
+                f"): it was loaded with a strength per layer (block weights), and one value would flatten them. Load "
+                f"it with a normal LoRA loader, at one strength, and queue again.")
+        if was == [value]:   # the loader's own value typed into the shot
+            return (model,)
+        out = with_lora_strength(model, sites, value, _remembered(_LORA_UUIDS, base + (value,), uuid.uuid4))
+        print(f"[BFS Shot LoRA Strength] shot {n}: {lora_name} {', '.join(format(x, 'g') for x in was)} -> {value:g} "
+              f"({len(sites)} weights)", flush=True)
+        return (out,)
+
+
 NODE_CLASS_MAPPINGS = {
     "BFSShotPlanner": BFSShotPlanner,
     "BFSShotUnpack": BFSShotUnpack,
@@ -6709,6 +6979,7 @@ NODE_CLASS_MAPPINGS = {
     "BFSShotH3ConditioningSimple": BFSShotH3ConditioningSimple,
     "BFSShotJoin": BFSShotJoin,
     "BFSShotSeed": BFSShotSeed,
+    "BFSShotLoraStrength": BFSShotLoraStrength,
     "BFSShowVideoFile": BFSShowVideoFile,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -6719,6 +6990,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "BFSShotH3ConditioningSimple": "BFS Shot H3 Conditioning",
     "BFSShotJoin": "BFS Shot Join",
     "BFSShotSeed": "BFS Shot Seed",
+    "BFSShotLoraStrength": "BFS Shot LoRA Strength",
     "BFSShowVideoFile": "BFS Show Video File",
 }
 

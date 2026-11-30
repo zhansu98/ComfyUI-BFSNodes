@@ -23,6 +23,7 @@ every shot inside that range.
 | **BFS Shot H3 Conditioning (Advanced)** | The full conditioning node. Adds the setting reference, the first-frame anchor and the experimental mask-guide controls; its `model` input passes through to `model` (older workflows routed the model through it). The duet lives in **BFS Shot H3 Duet** (1.113 took it out of this node). |
 | **BFS Shot Join** | Concatenates the decoded shots in order, trims each to its true length, cross-fades soft joins and returns the soundtrack. With *comparison* on it also returns a side-by-side video (original shot \| references \| result) with the shot's info and your *label* on top and its prompt below, ready for Create Video. *save to = mp4 file* writes the video (and the comparison) straight to MP4 files instead, one shot in memory at a time (long videos); `video_path` gives the file. |
 | **BFS Show Video File** | Shows an MP4 the join wrote (connect `video_path`) on the node and in ComfyUI's queue / assets list and history, like Save Video does, without encoding it again. With *comparison* on it also shows `<name>_comparison.mp4`. Nothing to show with *save to = images* (empty path). |
+| **BFS Shot LoRA Strength** | One LoRA strength per shot: placed after the LoRA loaders, it changes the strength of the LoRA you pick, only for the shots that have their own value (Shots tab). Other shots get the model untouched. |
 | **BFS Shot H3 Duet** | Renders one shot with H3: the shot's clip pinned beside the video (duet, no LoRA), the shot as an aligned guide (for body-swap LoRAs), or both. |
 
 ## The panel
@@ -36,7 +37,7 @@ The planner's panel has five tabs, in the order you work. The timeline stays on 
 | tab | what is there |
 |---|---|
 | 🎞 **Video** | pick or upload the video, audio, how it is split into shots (cuts or fixed length), generation size |
-| 🎬 **Shots** | one card per shot (scroll sideways, **← →** move between shots), the preview player and the selected shot's editor: reference & prompt, who is replaced (mask, generation mode, `{target}`), continuity, **Copy to other shots** |
+| 🎬 **Shots** | one card per shot (scroll sideways, **← →** move between shots), the preview player and the selected shot's editor: reference & prompt, who is replaced (mask, generation mode, `{target}`), continuity, **LoRA strength** (this shot's own, 🎚 on its card), **Copy to other shots** |
 | 👥 **People / Filters / Masks** | the cast found by face, shot filters and the global mask settings |
 | 📝 **Prompts & refs** | the global reference and prompt, the VLM and the reference descriptions (`{details}`) |
 | ▶ **Run** | **Checks** (what to fix before running, with a button to each shot) and how the shots run (shot by shot / queue loop / auto loop) |
@@ -140,6 +141,13 @@ card manages them.
   BFS Shot Join's `images`: loaders, LoRAs, sampler, seed, conditioning settings), so changing any of them runs every
   shot again. The join's own settings (crossfade, comparison) don't. A seed set to *randomize* changes on every Queue,
   so every Queue then runs every shot; fix the seed to keep the stored shots.
+- **LoRA strength of one shot (1.128.0):** with a **BFS Shot LoRA Strength** node after the LoRA loaders, a shot can
+  have its own strength for one LoRA (Shots tab). Adding the node renders nothing again. Setting, changing or
+  clearing a shot's value runs that shot again and the shots that continue from it, and no other. A value without the
+  node in the workflow is not used and renders nothing again (the Checks and the console say so). Moving the node,
+  connecting it to other nodes or picking another LoRA on it runs again only the shots that have a value and the
+  shots that continue from them. The strength on the LoRA's own loader still counts for every shot, as before. See
+  *One LoRA strength per shot* below.
 - **↻ Redo** a shot (Stored shots card): it runs again on the next Queue, and the shots that continue from it run
   after it (they turn ⏳ with it). Tick *↻ redoes only that shot* to keep the next shots as they are: they stay 💾 in
   the card (since 1.127.1; before, the card showed them ⏳ although they were kept), and the seam after the redone shot
@@ -719,6 +727,7 @@ Every setting in the panel has a hover tooltip (ⓘ). The main ones:
 | Skipped shots in the output | keep the original video there or remove those shots |
 | Mask: padding / expand / feather / temporal expand / blockify | crop context, paste-back growth and softness, flicker hold, square blocks |
 | Mask: threshold / max objects / paste back | SAM 3 text matching, objects tracked, paste only the mask or the whole box |
+| LoRA strength (shot) | this shot's strength (0 to 2) for the LoRA picked on BFS Shot LoRA Strength; empty = the strength on the LoRA's loader |
 | VLM: frames per shot / max tokens / image max side | how much the VLM sees, its answer limit, and the longest side of images sent for analysis (changing max tokens or image max side renders every stored shot again; 🤖 Auto prompt has its own answer limits) |
 
 ## One seed per shot: BFS Shot Seed (1.94.0)
@@ -727,6 +736,56 @@ A seed widget on the sampler gives every shot the SAME seed (the node runs once 
 **BFS Shot Seed** (shot in, seed out) makes it a choice: *same for every shot*, *increment per shot* (seed, seed+1 ...)
 or *random per shot* (unrelated but repeatable seeds from the base seed). `overrides` pins single shots, e.g.
 `3:12345, 5:777`, to keep the shots that came out well and re-roll only the others.
+
+## One LoRA strength per shot: BFS Shot LoRA Strength (1.128.0)
+
+The strength on a LoRA loader is one value for every shot, and changing it renders every stored shot again.
+**BFS Shot LoRA Strength** (model and shot in, model out) lets single shots differ, e.g. a little less of a character
+swap LoRA on the one shot where the source face has to show through, without touching the others.
+
+**Wiring**
+
+1. Leave your LoRA loaders as they are (same nodes, same strengths).
+2. Add **BFS Shot LoRA Strength** after the last LoRA loader: its `model` input takes that loader's model, and its
+   output goes where that model went (the guider / sampler, and the scheduler when it takes the model). Use one node
+   per model branch that renders shots (a second pass with its own LoRA loader needs its own node).
+3. `shot`: the planner's shots (BFS Shot Unpack's `shot` output, or BFS Shot Repack's).
+4. `lora_name`: the file of the LoRA the shots may change, the same file its loader loads.
+5. Queue once before setting any value: no stored shot may run. If shots are listed to run, undo and report it.
+
+**Use:** Shots tab → select the shot → **LoRA strength** → a value from 0 to 2 (0 = that LoRA at strength 0 for the shot).
+The card shows 🎚 with the value; **✕ use the loader's** clears it. Empty means the strength on the LoRA's loader.
+
+**What runs again:** see *Stored shots*. In short: a shot whose value is set, changed or cleared, and the shots that
+continue from it. Typing the loader's own value into a shot runs it again once although the picture is the same.
+Adding, removing or moving the node later, or picking another LoRA on it, runs the shots that have a value again (and
+the shots that continue from them); a shot without a value never runs again because of this node.
+
+**What it costs:** nothing for a shot without its own value (the node hands on the very model it received). When the
+value differs from the shot before (with models kept loaded between shots), ComfyUI patches the model again once.
+
+**Limits**
+
+- One value per shot; every BFS Shot LoRA Strength node that gets the shot applies it to its own LoRA.
+- The LoRA must be loaded before the node by a normal loader, at a strength other than 0, and not changed by another
+  node (LoRA Surgery, bypass loaders). Otherwise the node stops the run at the first shot that has a value, with a
+  message naming the LoRA: it does not guess.
+- The LoRA's weights must be on the model once. The same LoRA loaded twice, a copy of it under another file name, or
+  another loaded LoRA that contains some of the same layers: the node cannot tell which loader's strength to change
+  and stops the run (while two such LoRAs are loaded, the node cannot be used on either).
+- A LoRA loaded with a strength per layer (block weights) stops the run too: one value would flatten them.
+- Pick the very file the loader loads. The node acts on the picked file's weights wherever they sit on the model: a
+  pruned or split copy that holds only some of a loaded LoRA's layers changes only those layers, without stopping.
+- Only the model side changes: with a loader that also patches CLIP, the CLIP strength stays the loader's.
+- Pick the file on the node itself. When `lora_name` is fed by other nodes, anything that changes above it (a seed on
+  *randomize* too) runs the shots that have a value again.
+- A node placed after it that patches the model again (another LoRA loader) runs for every shot: keep this node
+  last, right before the guider.
+- The Checks look for the node when the plan is edited or a tab is opened, not at the moment you add it on the canvas.
+- The node looks for its LoRA only when a shot that has a value is rendered. After wiring it, give one shot of a short
+  range a value and Queue once, so that a wiring mistake does not stop a long run at its first shot with a value.
+- Not verified on every ComfyUI version: the node reads ComfyUI's patch list directly, and stops with a message if
+  its format is not the one it knows.
 
 ## Structured starting noise: BFS Shot Noise (1.94.0, experimental)
 

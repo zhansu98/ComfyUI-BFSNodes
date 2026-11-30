@@ -5192,4 +5192,891 @@ class RedoOnlyThatShotTest(unittest.TestCase):
         self.assertIn("Tick *↻ redoes only that shot* to keep the next shots as they are: they stay 💾 in the card", docs)
         self.assertIn("The tick counts when ↻ is clicked", docs)
         self.assertIn("A next shot that was already ⏳ is kept too and turns 💾 at the click: click ↻ on it if it should run.", docs)
-        self.assertIn('version = "1.127.1"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------- 1.128.0: one LoRA strength per shot
+class _Adapter:
+    """What ComfyUI keeps for a LoRA weight (comfy.weight_adapter.LoRAAdapter): an object with .weights."""
+
+    def __init__(self, weights):
+        self.weights = weights
+
+
+class _OtherAdapter(_Adapter):
+    pass
+
+
+class _Patcher:
+    """The part of ComfyUI's ModelPatcher the node uses: patches (key -> list of (strength, patch, strength_model,
+    offset, function)), patches_uuid, and clone() that copies each list and keeps the id."""
+
+    def __init__(self):
+        import uuid
+        self.patches = {}
+        self.patches_uuid = uuid.uuid4()
+
+    def clone(self):
+        n = _Patcher()
+        n.patches = {k: v[:] for k, v in self.patches.items()}
+        n.patches_uuid = self.patches_uuid
+        return n
+
+    def add(self, loaded, strength, strength_model=1.0, function=None):
+        import uuid
+        for k, v in loaded.items():
+            key, off = (k, None) if isinstance(k, str) else (k[0], k[1])
+            self.patches.setdefault(key, []).append((strength, v, strength_model, off, function))
+        self.patches_uuid = uuid.uuid4()
+        return self
+
+
+def _lora_weights(seed, keys):
+    """A LoRA file read from disk: new objects every time, equal values for the same seed."""
+    g = torch.Generator().manual_seed(seed)
+    return {k: _Adapter((torch.randn(4, 2, generator=g), torch.randn(2, 4, generator=g), 2.0, None, None, None))
+            for k in keys}
+
+
+class ShotLoraStrengthTest(unittest.TestCase):
+    """A shot may have its own strength for one LoRA (plan.segs[i].lora_strength), applied by the pass-through node
+    BFS Shot LoRA Strength placed after the LoRA loaders. Nothing that does not use it changes: not a signature, not
+    the render fingerprint (the node is invisible to it), not the model a shot without a value is rendered with."""
+
+    ANALYSIS = {"fps": 24.0, "n": 240, "score": [0.0] * 240, "raw": [0.0] * 240}
+    EXTRA = {"ref": "", "ref2": "", "prompt": "", "mask": "", "size": [960, 544], "render": "abc"}
+    CHAINED = [{"prompt": "Shot one.", "target": "the man"}, {}, {}, {"strength": 0.85, "inpaint": True}]
+    GOLD = ["40b42518dcef0d0e", "ef43a002c47fd0e7", "767ce8e1e6bd1471", "10e213088f989552"]   # at 1.127.0 (9670e3b)
+    GOLD_CUT = "9b814b42e4f37bd8"            # shot 3 with continuity off
+    FP1, FP2 = "ed1471f09c51d4c8", "8388483cfa6501a5"
+    R = ['"swap.safetensors"']
+    SWAP, TURBO = ["a.weight", "b.weight"], ["b.weight", "c.weight"]
+
+    def setUp(self):
+        for name in ("_LORA_SITES", "_LORA_UUIDS"):
+            getattr(SL, name, {}).clear()
+
+    @staticmethod
+    def _plan(segs):
+        import json
+        return SL._load_plan(json.dumps({"video": "x.mp4", "bounds": [60, 120, 180], "global_prompt": "Swap.",
+                                         "global_refs": ["a.png"], "segs": segs}))
+
+    def _segs(self, segs):
+        p = self._plan(segs)
+        return p, SL.resolve_plan(p, self.ANALYSIS)
+
+    def _sigs(self, segs, *lora):
+        p, out = self._segs(segs)
+        return [SL.shot_signature(p, s, 0, self.EXTRA, *lora) for s in out]
+
+    def _with(self, index, **fields):
+        return [dict(s, **fields) if i == index else dict(s) for i, s in enumerate(self.CHAINED)]
+
+    @staticmethod
+    def _graph2():
+        g = RenderFingerprintTest.graph()
+        g["12"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["6", 0], "lora_name": "turbo.safetensors", "strength_model": 1}}
+        g["7"] = {"class_type": "CFGGuider", "inputs": {"model": ["12", 0], "positive": ["3", 0], "negative": ["3", 0], "cfg": 1}}
+        g["13"] = {"class_type": "BasicScheduler", "inputs": {"model": ["12", 0], "scheduler": "simple", "steps": 8, "denoise": 1}}
+        g["14"] = {"class_type": "SamplerCustomAdvanced", "inputs": {"guider": ["7", 0], "sigmas": ["13", 0], "latent_image": ["3", 1]}}
+        g["8"]["inputs"]["samples"] = ["14", 0]
+        return g
+
+    # ---- what must not change
+    def test_stored_signatures_and_fingerprints_of_1_127_are_unchanged(self):
+        self.assertEqual(SL.render_fingerprint(RenderFingerprintTest.graph(), "1"), self.FP1)
+        self.assertEqual(SL.render_fingerprint(self._graph2(), "1"), self.FP2)
+        self.assertEqual(self._sigs(self.CHAINED), self.GOLD)
+        cut = self._sigs(self._with(2, chain="off"))
+        self.assertEqual(cut, self.GOLD[:2] + [self.GOLD_CUT] + self.GOLD[3:])
+        for s in self._segs(self.CHAINED)[1]:
+            self.assertNotIn("lora_strength", s)
+
+    # ---- the plan's value
+    def test_the_shot_value_is_kept_only_when_set_and_in_range(self):
+        f = SL.shot_lora_strength
+        for junk in (None, "", "   ", "junk", True, False, [], {}, [0.8], float("nan"), float("inf"), -float("inf"),
+                     "nan", "inf", 10 ** 400):
+            self.assertIsNone(f(junk), repr(junk)[:20])
+        for given, want in ((0.8, 0.8), ("0.85", 0.85), (0, 0.0), (-1, 0.0), (5, 2.0), (0.12345, 0.123), (2, 2.0),
+                            (" 1.2 ", 1.2), (1, 1.0)):
+            got = f(given)
+            self.assertEqual((got, type(got)), (want, float), repr(given))
+        self.assertEqual(SL.LORA_STRENGTH_RANGE, (0.0, 2.0))
+        segs = self._segs([{"lora_strength": 0.8}, {"lora_strength": None}, {"lora_strength": ""}, {}])[1]
+        self.assertEqual(segs[0]["lora_strength"], 0.8)
+        for s in segs[1:]:
+            self.assertNotIn("lora_strength", s)
+        self.assertEqual(self._segs([{"lora_strength": 7}, {}, {}, {}])[1][0]["lora_strength"], 2.0)
+        # the Mask opacity of a Mask only shot is another setting, untouched
+        self.assertEqual(self._segs(self.CHAINED)[1][3]["strength"], 0.85)
+        self.assertIn("lora_strength", SL._SIG_SKIP)
+
+    # ---- the signature
+    def test_only_a_shot_with_its_own_value_and_a_node_that_reads_it_changes_its_signature(self):
+        R, G = self.R, self.GOLD
+        self.assertEqual(self._sigs(self.CHAINED, R), G)                        # (a) the node, no value
+        own = self._with(1, lora_strength=0.8)
+        for none in ((), (None,), ([],)):                                       # (b) a value, no node: not used
+            self.assertEqual(self._sigs(own, *none), G)
+        c = self._sigs(own, R)                                                  # (c) both: that shot only
+        self.assertEqual([a == b for a, b in zip(c, G)], [True, False, True, True])
+        d = self._sigs(self._with(1, lora_strength=0.9), R)                     # (d) another value
+        self.assertNotEqual(d[1], c[1])
+        self.assertNotIn(d[1], G)
+        e = self._sigs(own, ['"other.safetensors"'])                            # (e) another LoRA on the node
+        self.assertEqual([a == b for a, b in zip(e, G)], [True, False, True, True])
+        self.assertNotEqual(e[1], c[1])
+        for unset in (None, ""):                                                # (f) cleared
+            self.assertEqual(self._sigs(self._with(1, lora_strength=unset), R), G)
+        self.assertEqual(self._sigs(own, R), c)                                 # stable
+        self.assertEqual(self._sigs(own, tuple(R)), c)
+        two = self._sigs(own, R + ['"turbo.safetensors"'])                      # a second node that reads the shot
+        self.assertNotEqual(two[1], c[1])
+        zero = self._sigs(self._with(1, lora_strength=0), R)                    # 0 is a value (the LoRA off)
+        self.assertNotIn(zero[1], (G[1], c[1]))
+
+    def test_shot_two_of_four_chained_shots_reruns_with_the_shots_after_it(self):
+        def status(segs, lora):
+            p, now = self._segs(segs)
+            _, was = self._segs([dict(s, lora_strength=None) for s in segs])
+            old = [SL.shot_signature(p, s, 0, self.EXTRA) for s in was]
+            new = [SL.shot_signature(p, s, 0, self.EXTRA, lora) for s in now]
+            d = tempfile.mkdtemp(dir=_TMP)
+            for i in range(4):
+                open(os.path.join(d, f"shot_{i:04d}.pt"), "wb").close()
+            st = {"done": [0, 1, 2, 3], "sig": {str(i): s for i, s in enumerate(old)},
+                  "gen": {str(i): f"g{i}" for i in range(4)}, "from": {str(i): f"g{i - 1}" for i in range(1, 4)},
+                  "cur": {"sigs": new, "prev": [bool(i > 0 and SL.uses_previous(s)) for i, s in enumerate(now)]}}
+            return SL.shot_status(st, d)
+        own = self._with(1, lora_strength=0.8)
+        self.assertEqual(status(own, self.R), [True, False, False, False])      # 2 and the shots that continue from it
+        cut = [dict(s, chain="off") if i == 2 else s for i, s in enumerate(own)]
+        self.assertEqual(status(cut, self.R), [True, False, True, True])        # shot 3 starts a new take: 2 only
+        self.assertEqual(status(own, None), [True, True, True, True])           # no node: the value is not used
+        self.assertEqual(status(self.CHAINED, self.R), [True, True, True, True])   # the node, no value: nothing
+
+    # ---- the render fingerprint
+    def test_the_node_is_invisible_to_the_render_fingerprint(self):
+        node = lambda model, shot, name: {"class_type": "BFSShotLoraStrength",
+                                          "inputs": {"model": model, "shot": shot, "lora_name": name}}
+        self.assertEqual(SL.LORA_NODE, "BFSShotLoraStrength")
+        self.assertEqual(SL.lora_readers(RenderFingerprintTest.graph(), "1"), [])
+        self.assertEqual(SL.lora_readers(None), [])
+        g = RenderFingerprintTest.graph()                                       # (i) between the loader and the sampler
+        g["20"] = node(["6", 0], ["2", 10], "swap_v1.safetensors")
+        g["7"]["inputs"]["model"] = ["20", 0]
+        self.assertEqual(SL.render_fingerprint(g, "1"), self.FP1)
+        self.assertEqual(SL.lora_readers(g, "1"), ['{"at": ["7", "model"], "from": ["6", 0], "lora": ["swap_v1.safetensors"]}'])
+        g["20"]["inputs"]["lora_name"] = "other.safetensors"                    # its LoRA: in the readers, not the hash
+        self.assertEqual(SL.render_fingerprint(g, "1"), self.FP1)
+        self.assertEqual(SL.lora_readers(g, "1"), [self._rec(["7", "model"], ["6", 0], "other.safetensors")])
+        g["20"]["inputs"]["lora_name"] = ["40", 0]                              # picked by another node
+        g["40"] = {"class_type": "PrimitiveString", "inputs": {"value": "swap_v1.safetensors"}}
+        self.assertEqual(SL.render_fingerprint(g, "1"), self.FP1)
+        self.assertEqual(SL.lora_readers(g, "1"), [self._rec(["7", "model"], ["6", 0], ["@", "PrimitiveString", 0, {"value": "swap_v1.safetensors"}])])
+        g = self._graph2()                                                      # (ii) two consumers of the model
+        g["20"] = node(["12", 0], ["1", 0], "swap_v1.safetensors")
+        g["7"]["inputs"]["model"] = g["13"]["inputs"]["model"] = ["20", 0]
+        self.assertEqual(SL.render_fingerprint(g, "1"), self.FP2)
+        self.assertEqual(SL.lora_readers(g, "1"), [self._rec(["13", "model"], ["12", 0], "swap_v1.safetensors"),
+                                                   self._rec(["7", "model"], ["12", 0], "swap_v1.safetensors")])
+        g["21"] = node(["20", 0], ["30", 0], "turbo.safetensors")               # (iii) two nodes chained, and
+        g["30"] = {"class_type": "BFSShotRepack", "inputs": {"shot": ["2", 10], "refs": ["31", 0]}}   # (iv) a shot
+        g["31"] = {"class_type": "BiRefNetRMBG", "inputs": {"image": ["2", 1], "model": "x"}}   # nothing else reads
+        g["7"]["inputs"]["model"] = g["13"]["inputs"]["model"] = ["21", 0]
+        self.assertEqual(SL.render_fingerprint(g, "1"), self.FP2)
+        both = [self._rec(["13", "model"], ["12", 0], "swap_v1.safetensors", "turbo.safetensors"),
+                self._rec(["7", "model"], ["12", 0], "swap_v1.safetensors", "turbo.safetensors")]
+        self.assertEqual(SL.lora_readers(g, "1"), both)
+        g["20"]["inputs"]["lora_name"], g["21"]["inputs"]["lora_name"] = "turbo.safetensors", "swap_v1.safetensors"
+        self.assertEqual(SL.lora_readers(g, "1"), both)                              # on one link the order of the
+        self.assertEqual(SL.render_fingerprint(g, "1"), self.FP2)                    # nodes does not count
+        g = self._graph2()                                                      # a node that does not feed the join
+        g["20"] = node(["12", 0], ["1", 0], "swap_v1.safetensors")
+        g["50"] = {"class_type": "PreviewModel", "inputs": {"model": ["20", 0]}}
+        self.assertEqual(SL.render_fingerprint(g, "1"), self.FP2)
+        self.assertEqual(SL.lora_readers(g, "1"), [])
+        prints = []
+        for name in ("a.safetensors", "b.safetensors"):                         # a node whose model is not connected
+            g = RenderFingerprintTest.graph()                                   # (ComfyUI refuses to run it): never
+            g["20"] = {"class_type": "BFSShotLoraStrength", "inputs": {"shot": ["2", 10], "lora_name": name}}   # stored
+            g["7"]["inputs"]["model"] = ["20", 0]
+            prints.append(SL.render_fingerprint(g, "1"))
+            self.assertEqual(SL.lora_readers(g, "1"), [self._rec(["7", "model"], ["20", 0], name)])
+        self.assertEqual(prints[0], prints[1])
+        g = RenderFingerprintTest.graph()                                       # a node wired to itself: no endless walk
+        g["20"] = node(["20", 0], ["2", 10], "x")
+        g["7"]["inputs"]["model"] = ["20", 0]
+        self.assertTrue(SL.render_fingerprint(g, "1"))
+        g = RenderFingerprintTest.graph()
+        del g["10"]
+        self.assertEqual(SL.render_fingerprint(g, "1"), "")                    # no join: as before
+        self.assertEqual(SL.render_fingerprint(None), "")
+        # what the loader's own strength does is as before: every shot
+        g = RenderFingerprintTest.graph()
+        g["20"] = node(["6", 0], ["2", 10], "swap_v1.safetensors")
+        g["7"]["inputs"]["model"] = ["20", 0]
+        g["6"]["inputs"]["strength_model"] = 0.8
+        self.assertNotEqual(SL.render_fingerprint(g, "1"), self.FP1)
+
+    def test_the_planner_counts_it_and_hands_it_to_the_shot(self):
+        import inspect
+        src = inspect.getsource(SL.BFSShotPlanner.plan_shots)
+        self.assertEqual(src.count("readers = lora_readers(graph, node_id)"), 1)
+        self.assertEqual(src.count("shot_signature(p, s, head_length(segs, i, p[\"grid\"]), extra, readers)"), 1)
+        self.assertEqual(src.count('"lora_strength": s.get("lora_strength"),'), 1)
+        # what is hashed for every shot is as it was: the readers never go there
+        extra = src[src.index("extra = {"):src.index("readers = lora_readers")]
+        import re
+        self.assertEqual(re.findall(r'"(\w+)":', extra), ["ref", "ref2", "prompt", "mask", "size", "render"])
+        self.assertIn("no BFS Shot LoRA Strength node feeds BFS Shot Join: the value is not used", src)
+
+    # ---- the node
+    def _models(self):
+        """base + swap LoRA at 1.0 + turbo LoRA at 1.0, as two stock loaders leave it."""
+        return _Patcher().add(_lora_weights(1, self.SWAP), 1.0).clone().add(_lora_weights(2, self.TURBO), 1.0)
+
+    def _probes(self, seed=1, keys=None):
+        calls = []
+
+        def probe(model, path):
+            calls.append(path)
+            return model.clone().add(_lora_weights(seed, keys or self.SWAP), 1.0).patches
+        return calls, probe
+
+    def test_a_shot_without_its_own_value_gets_the_model_untouched(self):
+        def never(*a, **k):
+            raise AssertionError("nothing is read for a shot without its own value")
+        model = self._models()
+        before = (model.patches_uuid, {k: list(v) for k, v in model.patches.items()})
+        with patch.object(SL, "_lora_file", never), patch.object(SL, "_lora_probe", never):
+            for shot in ({"index": 0, "lora_strength": None}, {"index": 0}, {"index": 0, "lora_strength": ""}):
+                self.assertIs(SL.BFSShotLoraStrength().apply(model, shot, "swap.safetensors")[0], model)
+        self.assertEqual((model.patches_uuid, {k: list(v) for k, v in model.patches.items()}), before)
+
+    def test_a_shot_with_its_own_value_changes_only_that_loras_strength(self):
+        model = self._models()
+        frozen = {k: list(v) for k, v in model.patches.items()}
+        calls, probe = self._probes()
+        with patch.object(SL, "_lora_file", lambda name: ("/loras/" + name, 5.0)), patch.object(SL, "_lora_probe", probe):
+            run = lambda m, v: SL.BFSShotLoraStrength().apply(m, {"index": 2, "lora_strength": v}, "swap.safetensors")[0]
+            out = run(model, 0.8)
+            self.assertIsNot(out, model)
+            self.assertEqual({k: [e[0] for e in v] for k, v in out.patches.items()},
+                             {"a.weight": [0.8], "b.weight": [0.8, 1.0], "c.weight": [1.0]})
+            for k, v in out.patches.items():                 # only the number: same patch objects, same other fields
+                for new, old in zip(v, model.patches[k]):
+                    self.assertIs(new[1], old[1])
+                    self.assertEqual(new[2:], old[2:])
+                    self.assertEqual(len(new), 5)
+            self.assertEqual({k: list(v) for k, v in model.patches.items()}, frozen)   # the model that came in
+            self.assertNotEqual(out.patches_uuid, model.patches_uuid)
+            self.assertEqual(calls, ["/loras/swap.safetensors"])
+            again = run(model, 0.8)                           # the next shot with the same value: the same id, so
+            self.assertEqual(again.patches_uuid, out.patches_uuid)   # ComfyUI does not patch the model again
+            self.assertEqual(len(calls), 1)                   # and the file is not read again
+            other = run(model, 0.5)
+            self.assertNotIn(other.patches_uuid, (out.patches_uuid, model.patches_uuid))
+            self.assertEqual(len(calls), 1)
+            twin = model.clone()                              # the same loaders' model, as another object
+            self.assertEqual(run(twin, 0.8).patches_uuid, out.patches_uuid)
+            self.assertEqual(len(calls), 1)
+            fresh = self._models()                            # other loaders (another patches id): looked up again
+            self.assertNotEqual(run(fresh, 0.8).patches_uuid, out.patches_uuid)
+            self.assertEqual(len(calls), 2)
+        with patch.object(SL, "_lora_file", lambda name: ("/loras/" + name, 6.0)), patch.object(SL, "_lora_probe", probe):
+            changed = SL.BFSShotLoraStrength().apply(model, {"index": 2, "lora_strength": 0.8}, "swap.safetensors")[0]
+            self.assertNotEqual(changed.patches_uuid, out.patches_uuid)   # the file changed on disk
+            self.assertEqual(len(calls), 3)
+        # another LoRA of the same model, same value: its own entries and its own id
+        turbo_calls, turbo_probe = self._probes(2, self.TURBO)
+        with patch.object(SL, "_lora_file", lambda name: ("/loras/" + name, 5.0)), patch.object(SL, "_lora_probe", turbo_probe):
+            other = SL.BFSShotLoraStrength().apply(model, {"index": 2, "lora_strength": 0.8}, "turbo.safetensors")[0]
+        self.assertEqual({k: [e[0] for e in v] for k, v in other.patches.items()},
+                         {"a.weight": [1.0], "b.weight": [1.0, 0.8], "c.weight": [0.8]})
+        self.assertNotEqual(other.patches_uuid, out.patches_uuid)
+        self.assertEqual(len(turbo_calls), 1)
+
+    def test_the_rest_of_an_entry_is_kept(self):
+        fn = lambda w: w
+        swap = _lora_weights(1, self.SWAP)
+        model = _Patcher().add({("a.weight", (0, 0, 2)): swap["a.weight"], "b.weight": swap["b.weight"]}, 1.0, 0.5, fn)
+        again = _lora_weights(1, self.SWAP)
+        probe = lambda m, path: m.clone().add({("a.weight", (0, 0, 2)): again["a.weight"], "b.weight": again["b.weight"]}, 1.0).patches
+        with patch.object(SL, "_lora_file", lambda name: ("/loras/" + name, 5.0)), patch.object(SL, "_lora_probe", probe):
+            out = SL.BFSShotLoraStrength().apply(model, {"index": 0, "lora_strength": 1.5}, "swap.safetensors")[0]
+        self.assertEqual(out.patches["a.weight"][0], (1.5, swap["a.weight"], 0.5, (0, 0, 2), fn))
+        self.assertEqual(out.patches["b.weight"][0], (1.5, swap["b.weight"], 0.5, None, fn))
+        self.assertEqual(model.patches["a.weight"][0][0], 1.0)
+
+    def test_a_second_node_changes_its_own_lora_on_the_first_ones_result(self):
+        model = self._models()
+        swap_calls, swap_probe = self._probes(1, self.SWAP)
+        turbo_calls, turbo_probe = self._probes(2, self.TURBO)
+        shot = {"index": 0, "lora_strength": 0.7}
+        with patch.object(SL, "_lora_file", lambda name: ("/loras/" + name, 5.0)):
+            with patch.object(SL, "_lora_probe", swap_probe):
+                first = SL.BFSShotLoraStrength().apply(model, shot, "swap.safetensors")[0]
+            with patch.object(SL, "_lora_probe", turbo_probe):
+                second = SL.BFSShotLoraStrength().apply(first, shot, "turbo.safetensors")[0]
+                self.assertEqual({k: [e[0] for e in v] for k, v in second.patches.items()},
+                                 {"a.weight": [0.7], "b.weight": [0.7, 0.7], "c.weight": [0.7]})
+                again = SL.BFSShotLoraStrength().apply(first, shot, "turbo.safetensors")[0]
+                self.assertEqual(again.patches_uuid, second.patches_uuid)
+                self.assertEqual(len(turbo_calls), 1)
+
+    def test_a_lora_that_is_not_on_the_model_stops_the_run(self):
+        model = self._models()
+        shot = {"index": 4, "lora_strength": 0.8}
+        with patch.object(SL, "_lora_file", lambda name: ("/loras/" + name, 5.0)):
+            _, absent = self._probes(3, ["a.weight", "b.weight"])              # another file's weights
+            with patch.object(SL, "_lora_probe", absent):
+                with self.assertRaises(ValueError) as e:
+                    SL.BFSShotLoraStrength().apply(model, shot, "other.safetensors")
+            for said in ("shot 5", "0.8", "'other.safetensors'", "is not on the model", "after that LoRA's loader",
+                         "found 0 of 2 weights"):
+                self.assertIn(said, str(e.exception))
+            self.assertEqual(SL._LORA_SITES, {})                               # nothing is remembered of a failure
+            g = torch.Generator().manual_seed(1)
+            half = {"a.weight": _Adapter((torch.randn(4, 2, generator=g), torch.randn(2, 4, generator=g), 2.0, None, None, None)),
+                    "b.weight": _Adapter((torch.zeros(4, 2), torch.zeros(2, 4), 2.0, None, None, None))}
+            with patch.object(SL, "_lora_probe", lambda m, p: m.clone().add(half, 1.0).patches):
+                with self.assertRaises(ValueError) as e:                       # found on one weight only: not that file
+                    SL.BFSShotLoraStrength().apply(model, shot, "half.safetensors")
+            self.assertIn("found 1 of 2 weights", str(e.exception))
+            with patch.object(SL, "_lora_probe", lambda m, p: m.clone().patches):   # the file gave no weight at all
+                with self.assertRaises(ValueError):
+                    SL.BFSShotLoraStrength().apply(model, shot, "empty.safetensors")
+            odd = self._models()
+            odd.patches["a.weight"][0] = {"strength": 1.0}                     # not ComfyUI's patch format (as read)
+            _, probe = self._probes()
+            with patch.object(SL, "_lora_probe", probe):
+                with self.assertRaises(RuntimeError) as e:
+                    SL.BFSShotLoraStrength().apply(odd, shot, "swap.safetensors")
+            self.assertIn("patch format", str(e.exception))
+        self.assertRaises(RuntimeError, SL.with_lora_strength, model, [("a.weight", 9)], 0.8, "id")
+        self.assertRaises(RuntimeError, SL.with_lora_strength, model, [("zzz", 0)], 0.8, "id")
+
+    def test_a_value_equal_to_the_loaders_returns_the_model_untouched(self):
+        model = self._models()
+        calls, probe = self._probes()
+        with patch.object(SL, "_lora_file", lambda name: ("/loras/" + name, 5.0)), patch.object(SL, "_lora_probe", probe):
+            for value in (1.0, 1, "1.0"):
+                self.assertIs(SL.BFSShotLoraStrength().apply(model, {"index": 0, "lora_strength": value}, "swap.safetensors")[0], model)
+            self.assertEqual(SL._LORA_UUIDS, {})
+            self.assertIsNot(SL.BFSShotLoraStrength().apply(model, {"index": 0, "lora_strength": 0}, "swap.safetensors")[0], model)
+
+    def test_patches_are_matched_by_content(self):
+        same = SL._same_patch
+        a = torch.arange(6.0).reshape(2, 3)
+        self.assertTrue(same(a, a.clone()))
+        self.assertFalse(same(a, a.clone().to(torch.float64)))
+        self.assertFalse(same(a, a.reshape(3, 2)))
+        b = a.clone(); b[0, 0] = 9
+        self.assertFalse(same(a, b))
+        self.assertFalse(same(a, None))
+        self.assertFalse(same(None, a))
+        self.assertTrue(same(None, None))
+        self.assertTrue(same((a, 2.0, None, (a,)), [a.clone(), 2.0, None, (a.clone(),)]))
+        self.assertFalse(same((a, 2.0, None), (a, 2.0)))
+        self.assertFalse(same((a, 2.0), (a, 3.0)))
+        self.assertFalse(same((a,), a))
+        self.assertTrue(same(_Adapter((a, 2.0)), _Adapter((a.clone(), 2.0))))
+        self.assertFalse(same(_Adapter((a, 2.0)), _OtherAdapter((a, 2.0))))
+        self.assertFalse(same(_Adapter((a, 2.0)), _Adapter((b, 2.0))))
+        self.assertFalse(same(_Adapter((a,)), (a,)))
+        self.assertTrue(same("diff", "diff"))
+        # sites: the entries a second reading of the file adds, found among those the model already has
+        swap = _lora_weights(1, self.SWAP)
+        base = _Patcher().add(swap, 1.0).add(_lora_weights(2, self.TURBO), 0.6)
+        sites, missing, twice = SL.lora_patch_sites(base.patches, base.clone().add(_lora_weights(1, self.SWAP), 1.0).patches)
+        self.assertEqual((sorted(sites), missing, twice), ([("a.weight", 0), ("b.weight", 0)], 0, 0))
+        double = base.clone().add(_lora_weights(1, self.SWAP), 0.3)             # the same LoRA loaded twice upstream:
+        self.assertEqual(SL.lora_patch_sites(double.patches, double.clone().add(_lora_weights(1, self.SWAP), 1.0).patches),
+                         ([], 0, 2))                                            # which one is meant cannot be told
+        half = base.clone().add({"a.weight": _lora_weights(1, self.SWAP)["a.weight"]}, 0.3)   # one of its layers twice
+        self.assertEqual(SL.lora_patch_sites(half.patches, half.clone().add(_lora_weights(1, self.SWAP), 1.0).patches),
+                         ([("b.weight", 0)], 0, 1))
+        off = _Patcher().add({("a.weight", (0, 0, 2)): swap["a.weight"]}, 1.0)   # the same weights at another offset
+        self.assertEqual(SL.lora_patch_sites(off.patches, off.clone().add({"a.weight": _lora_weights(1, self.SWAP)["a.weight"]}, 1.0).patches),
+                         ([], 1, 0))
+        self.assertEqual(SL.lora_patch_sites(base.patches, base.clone().patches), ([], 0, 0))
+
+    def test_the_caches_hold_no_model_and_stay_small(self):
+        model = self._models()
+        calls, probe = self._probes()
+        with patch.object(SL, "_lora_file", lambda name: ("/loras/" + name, 5.0)), patch.object(SL, "_lora_probe", probe):
+            for k in range(SL._LORA_CACHE_MAX + 40):
+                SL.BFSShotLoraStrength().apply(model, {"index": 0, "lora_strength": 0.001 * (k + 1)}, "swap.safetensors")
+        self.assertLessEqual(len(SL._LORA_UUIDS), SL._LORA_CACHE_MAX)
+        self.assertEqual(len(SL._LORA_SITES), 1)
+
+        def flat(x):
+            if isinstance(x, dict):
+                for a, b in x.items():
+                    yield from flat(a)
+                    yield from flat(b)
+            elif isinstance(x, (list, tuple)):
+                for a in x:
+                    yield from flat(a)
+            else:
+                yield x
+        import uuid
+        for x in list(flat(SL._LORA_SITES)) + list(flat(SL._LORA_UUIDS)):
+            self.assertIsInstance(x, (str, int, float, uuid.UUID), type(x))
+
+    def test_the_node_is_registered_with_model_shot_and_lora(self):
+        with patch.object(SL.folder_paths, "get_filename_list", lambda kind: [kind + "/swap.safetensors"], create=True):
+            types_ = SL.BFSShotLoraStrength.INPUT_TYPES()
+        self.assertEqual(list(types_), ["required"])
+        self.assertEqual(list(types_["required"]), ["model", "shot", "lora_name"])
+        self.assertEqual((types_["required"]["model"][0], types_["required"]["shot"][0]), ("MODEL", "BFS_SHOT"))
+        self.assertEqual(types_["required"]["lora_name"][0], ["loras/swap.safetensors"])
+        self.assertEqual((SL.BFSShotLoraStrength.RETURN_TYPES, SL.BFSShotLoraStrength.FUNCTION), (("MODEL",), "apply"))
+        self.assertFalse(hasattr(SL.BFSShotLoraStrength, "IS_CHANGED"))
+        self.assertIs(SL.NODE_CLASS_MAPPINGS["BFSShotLoraStrength"], SL.BFSShotLoraStrength)
+        self.assertEqual(SL.NODE_DISPLAY_NAME_MAPPINGS["BFSShotLoraStrength"], "BFS Shot LoRA Strength")
+        self.assertEqual(SL.LORA_NODE, "BFSShotLoraStrength")
+
+    # ---- the panel and the docs
+    def test_the_panel_keeps_the_field_out_of_plans_that_do_not_use_it(self):
+        src = _panel_src()
+        common = (ROOT / "web/js/shotloop/common.js").read_text(encoding="utf-8")
+        self.assertEqual(src.count("lora_strength: m.lora_strength ?? null,"), 1)
+        self.assertEqual(src.count("...(keep[i]?.lora_strength != null ? { lora_strength: keep[i].lora_strength } : {}),"), 1)
+        self.assertEqual(src.count("delete meta(i).lora_strength"), 1)
+        defaults = common[common.index("export const DEFAULTS = {"):common.index("export const MASK_DEFAULTS")]
+        self.assertNotIn("lora_strength", defaults)
+        for f in (ROOT / "web/js").rglob("*.js"):
+            self.assertNotRegex(f.read_text(encoding="utf-8"), r"lora_strength: *[0-9]", f.name)
+        # the setter (run in tests/test_lora_nodes.mjs): empty or junk removes the key, a number is kept in range
+        line = _panel_line(src, "const setLoraStrength = ")
+        self.assertIn("Math.round(Math.min(2, Math.max(0, x)) * 100) / 100", line)
+        self.assertIn("if (!Number.isFinite(x)) delete meta(i).lora_strength;", line)
+
+    def test_the_shot_editor_offers_it_and_the_docs_say_what_reruns(self):
+        src = _panel_src()
+        view = (ROOT / "web/js/shotloop/view_shots.js").read_text(encoding="utf-8")
+        common = (ROOT / "web/js/shotloop/common.js").read_text(encoding="utf-8")
+        docs = " ".join((ROOT / "web/js/docs/BFSShotPlanner.md").read_text(encoding="utf-8").split())
+        for said in ('section("LoRA strength", [', "Changing it renders this shot again, and the shots that continue from it; no "
+                     "other stored shot.", "Not the Mask opacity of Mask only shots.", '"🎚 "', "c.setLoraStrength(i, e.target.value)",
+                     'c.setLoraStrength(i, "")', "c.loraNodes.value === 0",
+                     "return h(\"div\", { class: \"card\" }, [head, problems, refPrompt, who, cont, lora, copy]);"):
+            self.assertIn(said, view, said)
+        self.assertIn('if (s.lora_strength != null && loraNodes.value === 0) add("warn", "has its own LoRA strength, but the workflow '
+                      'has no BFS Shot LoRA Strength node: the value is not used (add the node after your LoRA loaders)")', src)
+        self.assertIn("loraNodes: () => loraNodesIn(app, node),", src)
+        self.assertLess(src.index("function loraNodesIn"), src.index("async function vlmSourceOf"))
+        for name in ("setLoraStrength", "loraNodes"):
+            self.assertRegex(src[src.index("  const c = {"):src.index("  return () => {")], r"\b" + name + r"\b")
+        for key in ('"LoRA strength": [', '"the loader\'s": [', '"✕ use the loader\'s": ['):
+            self.assertEqual(common.count(key), 1, key)
+        for said in ("## One LoRA strength per shot: BFS Shot LoRA Strength (1.128.0)",
+                     "| **BFS Shot LoRA Strength** | One LoRA strength per shot:",
+                     "- **LoRA strength of one shot (1.128.0):**",
+                     "Adding the node renders nothing again",
+                     "after the last LoRA loader",
+                     "(0 = that LoRA at strength 0 for the shot)",
+                     "Adding, removing or moving the node later, or picking another LoRA on it, runs the shots that have a value again",
+                     "The node looks for its LoRA only when a shot that has a value is rendered.",
+                     "The LoRA's weights must be on the model once.",
+                     "A LoRA loaded with a strength per layer (block weights) stops the run too",
+                     "a pruned or split copy that holds only some of a loaded LoRA's layers changes only those layers, without stopping.",
+                     "Only the model side changes",
+                     "Pick the file on the node itself.",
+                     "Moving the node, connecting it to other nodes or picking another LoRA on it runs again only the shots that "
+                     "have a value and the shots that continue from them.",
+                     "| LoRA strength (shot) |"):
+            self.assertIn(said, docs, said)
+        self.assertIn('version = "1.128.0"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertTrue((ROOT / "tests/test_lora_nodes.mjs").exists())
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed: tests/test_lora_nodes.mjs was not run")
+        out = subprocess.run([node, str(ROOT / "tests/test_lora_nodes.mjs")], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual((out.returncode, out.stdout.strip().splitlines()[-1]), (0, "all ok"), out.stdout + out.stderr)
+
+    # ---- the readers: where each node sits and what it acts on (a valued shot's signature holds them)
+    @staticmethod
+    def _rec(at, source, *lora):
+        import json
+        return json.dumps({"at": at, "from": source, "lora": list(lora)}, sort_keys=True)
+
+    @staticmethod
+    def _lnode(model, name="swap_v1.safetensors", shot=("2", 10)):
+        return {"class_type": "BFSShotLoraStrength", "inputs": {"model": list(model), "shot": list(shot), "lora_name": name}}
+
+    @classmethod
+    def _graph3(cls):
+        """_graph2 and a second pass: turbo (12) -> upscale LoRA (15) -> second guider (16) and scheduler (17)."""
+        g = cls._graph2()
+        g["15"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["12", 0], "lora_name": "upscale.safetensors", "strength_model": 1}}
+        g["16"] = {"class_type": "CFGGuider", "inputs": {"model": ["15", 0], "positive": ["3", 0], "negative": ["3", 0], "cfg": 1}}
+        g["17"] = {"class_type": "BasicScheduler", "inputs": {"model": ["15", 0], "scheduler": "simple", "steps": 3, "denoise": 0.4}}
+        g["18"] = {"class_type": "SamplerCustomAdvanced", "inputs": {"guider": ["16", 0], "sigmas": ["17", 0], "latent_image": ["14", 0]}}
+        g["8"]["inputs"]["samples"] = ["18", 0]
+        return g
+
+    @classmethod
+    def _first(cls, g, node_id="20", name="swap_v1.safetensors"):
+        g[node_id] = cls._lnode(["12", 0], name)
+        g["7"]["inputs"]["model"] = g["13"]["inputs"]["model"] = [node_id, 0]
+        return g
+
+    @classmethod
+    def _second(cls, g, node_id="20", name="swap_v1.safetensors"):
+        g[node_id] = cls._lnode(["15", 0], name)
+        g["16"]["inputs"]["model"] = g["17"]["inputs"]["model"] = [node_id, 0]
+        return g
+
+    def _moved(self, before, after):
+        """The shots whose signature differs between two workflows (shot 2 has 0.8); the fingerprint must not."""
+        self.assertEqual(SL.render_fingerprint(before, "1"), SL.render_fingerprint(after, "1"))
+        own = self._with(1, lora_strength=0.8)
+        a, b = self._sigs(own, SL.lora_readers(before, "1")), self._sigs(own, SL.lora_readers(after, "1"))
+        return [i + 1 for i, (x, y) in enumerate(zip(a, b)) if x != y]
+
+    def test_the_readers_say_where_each_node_sits_and_what_it_acts_on(self):
+        import copy
+        import json
+        # the form is stored in signatures from 1.128.0 on: pinned
+        pin = self._graph2()
+        pin["20"] = self._lnode(["12", 0], shot=("1", 0))
+        pin["7"]["inputs"]["model"] = pin["13"]["inputs"]["model"] = ["20", 0]
+        readers = SL.lora_readers(pin, "1")
+        self.assertEqual(readers, ['{"at": ["13", "model"], "from": ["12", 0], "lora": ["swap_v1.safetensors"]}',
+                                   '{"at": ["7", "model"], "from": ["12", 0], "lora": ["swap_v1.safetensors"]}'])
+        self.assertEqual(self._sigs(self._with(1, lora_strength=0.8), readers),
+                         [self.GOLD[0], "77b29791a562e5f6", self.GOLD[2], self.GOLD[3]])
+        fp3 = SL.render_fingerprint(self._graph3(), "1")
+        base = self._first(self._graph3())
+        self.assertEqual(SL.render_fingerprint(base, "1"), fp3)
+        split = self._graph3()                                  # before the split: both passes get the value
+        split["20"] = self._lnode(["12", 0])
+        split["7"]["inputs"]["model"] = split["13"]["inputs"]["model"] = split["15"]["inputs"]["model"] = ["20", 0]
+        early = self._graph3()                                  # before the turbo loader
+        early["20"] = self._lnode(["6", 0])
+        early["12"]["inputs"]["model"] = ["20", 0]
+        two = self._second(self._first(self._graph3(), "20", "swap_v1.safetensors"), "21", "upscale.safetensors")
+        exchanged = self._second(self._first(self._graph3(), "20", "upscale.safetensors"), "21", "swap_v1.safetensors")
+        more = copy.deepcopy(base)                              # the second-pass loader now takes the node's model too
+        more["15"]["inputs"]["model"] = ["20", 0]
+        less = copy.deepcopy(base)                              # the scheduler taken off the node
+        less["13"]["inputs"]["model"] = ["12", 0]
+        guider, scheduler = self._graph3(), self._graph3()
+        guider["20"] = scheduler["20"] = self._lnode(["12", 0])
+        guider["7"]["inputs"]["model"], scheduler["13"]["inputs"]["model"] = ["20", 0], ["20", 0]
+
+        def merge(which):
+            g = self._graph3()
+            g["19"] = {"class_type": "ModelMergeSimple", "inputs": {"model1": ["12", 0], "model2": ["12", 0], "ratio": 0.5}}
+            g["7"]["inputs"]["model"] = ["19", 0]
+            g["20"] = self._lnode(["12", 0])
+            g["19"]["inputs"][which] = ["20", 0]
+            return g
+        other = copy.deepcopy(base)                             # the node fed by another loader of the same class
+        other["20"]["inputs"]["model"] = ["15", 0]
+        for name, before, after in (("first pass -> second pass", base, self._second(self._graph3())),
+                                    ("before the split", base, split), ("before the turbo loader", base, early),
+                                    ("two nodes on two passes, their LoRAs exchanged", two, exchanged),
+                                    ("a consumer added", base, more), ("a consumer taken off", base, less),
+                                    ("guider only -> scheduler only", guider, scheduler),
+                                    ("model1 -> model2 of one consumer", merge("model1"), merge("model2")),
+                                    ("its model from another loader", base, other),
+                                    ("the node removed", base, self._graph3()),
+                                    ("another LoRA picked", base, self._first(self._graph3(), "20", "other.safetensors"))):
+            self.assertEqual(self._moved(before, after), [2], name)
+        numbers = copy.deepcopy(base)                           # the same links written with numbers
+        numbers["7"]["inputs"]["model"] = numbers["13"]["inputs"]["model"] = [20, 0]
+        numbers["20"]["inputs"]["model"] = [12, 0]
+        preview = copy.deepcopy(base)
+        preview["50"] = {"class_type": "PreviewModel", "inputs": {"model": ["20", 0]}}
+        each = self._graph3()                                   # one node for guider and scheduler -> one node each
+        each["20"], each["21"] = self._lnode(["12", 0]), self._lnode(["12", 0])
+        each["7"]["inputs"]["model"], each["13"]["inputs"]["model"] = ["20", 0], ["21", 0]
+        ab, ba = self._graph3(), self._graph3()                 # two nodes chained on one link, their LoRAs exchanged
+        ab["20"], ab["21"] = self._lnode(["12", 0], "swap_v1.safetensors"), self._lnode(["20", 0], "turbo.safetensors")
+        ba["20"], ba["21"] = self._lnode(["12", 0], "turbo.safetensors"), self._lnode(["20", 0], "swap_v1.safetensors")
+        for g in (ab, ba):
+            g["7"]["inputs"]["model"] = g["13"]["inputs"]["model"] = ["21", 0]
+        reverse = dict(reversed(list(copy.deepcopy(base).items())))   # the same workflow written in another order
+        for k in reverse:
+            reverse[k] = dict(reverse[k], inputs=dict(reversed(list(reverse[k]["inputs"].items()))))
+        for name, before, after in (("the node deleted and added again (another id)", base, self._first(self._graph3(), "99")),
+                                    ("links written with numbers", base, numbers), ("a preview of the node's model", base, preview),
+                                    ("one node each instead of one for both", base, each),
+                                    ("two chained nodes, their LoRAs exchanged", ab, ba),
+                                    ("written in another order", base, reverse)):
+            self.assertEqual(self._moved(before, after), [], name)
+        self.assertEqual(SL.lora_readers(ab, "1")[0], self._rec(["13", "model"], ["12", 0], "swap_v1.safetensors", "turbo.safetensors"))
+        self.assertEqual(self._moved(base, ab), [2])            # a second node behind the first: another LoRA changes too
+        # nothing about the node's own id, and every record is a JSON object with these three keys
+        for r in SL.lora_readers(self._first(self._graph3(), "99"), "1"):
+            self.assertEqual(sorted(json.loads(r)), ["at", "from", "lora"])
+            self.assertNotIn("99", r)
+
+    def test_a_linked_lora_name_is_followed_to_where_it_comes_from(self):
+        import copy
+        prim = lambda value: {"class_type": "PrimitiveString", "inputs": {"value": value}}
+        link = self._first(self._graph2(), "20", ["40", 0])
+        link["40"] = prim("swap_v1.safetensors")
+        said = ["@", "PrimitiveString", 0, {"value": "swap_v1.safetensors"}]
+        self.assertEqual(SL.lora_readers(link, "1"), [self._rec(["13", "model"], ["12", 0], said), self._rec(["7", "model"], ["12", 0], said)])
+        self.assertEqual(SL.render_fingerprint(link, "1"), self.FP2)
+        changed = copy.deepcopy(link)
+        changed["40"]["inputs"]["value"] = "turbo.safetensors"                 # what it picks changed
+        self.assertEqual(self._moved(link, changed), [2])
+        switch = copy.deepcopy(link)                                           # a switch over two names
+        switch["40"] = {"class_type": "StringSwitch", "inputs": {"a": ["41", 0], "b": ["42", 0], "pick": "a"}}
+        switch["41"], switch["42"] = prim("swap_v1.safetensors"), prim("turbo.safetensors")
+        deeper = copy.deepcopy(switch)
+        deeper["41"]["inputs"]["value"] = "other.safetensors"
+        self.assertEqual(self._moved(switch, deeper), [2])
+        turned = copy.deepcopy(switch)
+        turned["40"]["inputs"]["a"], turned["40"]["inputs"]["b"] = ["42", 0], ["41", 0]
+        self.assertEqual(self._moved(switch, turned), [2])
+        renumbered = copy.deepcopy(link)                                       # the same source under another id
+        renumbered["77"] = renumbered.pop("40")
+        renumbered["20"]["inputs"]["lora_name"] = ["77", 0]
+        self.assertEqual(self._moved(link, renumbered), [])
+        via = self._first(self._graph2(), "20", ["60", 0])                     # a source that reads the planner
+        via["60"] = {"class_type": "PickLora", "inputs": {"shot": ["2", 10], "text": ["1", 3], "fallback": "swap_v1.safetensors"}}
+        edited = copy.deepcopy(via)
+        edited["1"]["inputs"]["plan"] = "{\"run\": \"stored\"}"
+        self.assertEqual(self._moved(via, edited), [])                         # the plan's own keys decide, not this
+        text = " ".join(SL.lora_readers(via, "1"))
+        self.assertNotIn("plan", text)
+        self.assertNotIn("run", text)
+        self.assertIn('["@", "PickLora", 0, {"fallback": "swap_v1.safetensors", "shot": ["@", "BFSShotUnpack", 10], '
+                      '"text": ["@", "BFSShotPlanner", 3]}]', text)
+        loop = self._first(self._graph2(), "20", ["40", 0])                    # a loop above it: the walk ends
+        loop["40"] = {"class_type": "A", "inputs": {"x": ["41", 0], "y": ["41", 0]}}
+        loop["41"] = {"class_type": "B", "inputs": {"x": ["40", 0]}}
+        self.assertEqual(SL.lora_readers(loop, "1")[0], self._rec(
+            ["13", "model"], ["12", 0], ["@", "A", 0, {"x": ["@", "B", 0, {"x": ["@", "A", 0, 0]}], "y": ["@", "B", 0, 1]}]))
+        gone = self._first(self._graph2(), "20", ["40", 0])                    # a source that is not in the graph
+        self.assertEqual(SL.lora_readers(gone, "1")[0], self._rec(["13", "model"], ["12", 0], ["@", None, 0]))
+        # a node two sources share: which of them is written out does not depend on the order the inputs were written in
+        shared = self._first(self._graph2(), "20", ["40", 0])
+        shared["40"] = {"class_type": "StringSwitch", "inputs": {"a": ["41", 0], "b": ["42", 0], "pick": "a"}}
+        shared["41"] = {"class_type": "Text", "inputs": {"text": ["43", 0]}}
+        shared["42"] = {"class_type": "Text", "inputs": {"text": ["43", 0]}}
+        shared["43"] = prim("swap_v1.safetensors")
+        other_order = copy.deepcopy(shared)
+        other_order["40"]["inputs"] = {"pick": "a", "b": ["42", 0], "a": ["41", 0]}
+        self.assertEqual(self._moved(shared, other_order), [])
+        self.assertIn('{"a": ["@", "Text", 0, {"text": ["@", "PrimitiveString", 0, {"value": "swap_v1.safetensors"}]}], '
+                      '"b": ["@", "Text", 0, {"text": ["@", "PrimitiveString", 0, 2]}], "pick": "a"}', SL.lora_readers(shared, "1")[0])
+        # the planner is known by its id too (as in the fingerprint), whatever its class is called
+        named = self._first(self._graph2(), "20", ["60", 0])
+        named["60"] = {"class_type": "PickLora", "inputs": {"text": ["90", 0]}}
+        named["90"] = {"class_type": "SomePlanner", "inputs": {"plan": "{}"}}
+        self.assertIn('["@", "PickLora", 0, {"text": ["@", "SomePlanner", 0]}]', SL.lora_readers(named, "90")[0])
+        self.assertIn('["@", "PickLora", 0, {"text": ["@", "SomePlanner", 0, {"plan": "{}"}]}]', SL.lora_readers(named, "1")[0])
+        for g in (changed, switch, deeper, turned, renumbered, via, edited, loop, gone, shared, other_order, named):
+            self.assertEqual(SL.render_fingerprint(g, "1"), self.FP2)
+
+    def test_moving_the_node_reruns_only_the_shots_with_a_value(self):
+        def status(segs, stored_with, now_with):
+            p, now = self._segs(segs)
+            old = [SL.shot_signature(p, s, 0, self.EXTRA, stored_with) for s in now]
+            new = [SL.shot_signature(p, s, 0, self.EXTRA, now_with) for s in now]
+            d = tempfile.mkdtemp(dir=_TMP)
+            for i in range(4):
+                open(os.path.join(d, f"shot_{i:04d}.pt"), "wb").close()
+            st = {"done": [0, 1, 2, 3], "sig": {str(i): s for i, s in enumerate(old)},
+                  "gen": {str(i): f"g{i}" for i in range(4)}, "from": {str(i): f"g{i - 1}" for i in range(1, 4)},
+                  "cur": {"sigs": new, "prev": [bool(i > 0 and SL.uses_previous(s)) for i, s in enumerate(now)]}}
+            return SL.shot_status(st, d)
+        first = SL.lora_readers(self._first(self._graph3()), "1")
+        second = SL.lora_readers(self._second(self._graph3()), "1")
+        again = SL.lora_readers(self._first(self._graph3(), "99"), "1")
+        own = self._with(1, lora_strength=0.8)
+        self.assertEqual(status(own, first, second), [True, False, False, False])
+        cut = [dict(s, chain="off") if i == 2 else s for i, s in enumerate(own)]
+        self.assertEqual(status(cut, first, second), [True, False, True, True])
+        self.assertEqual(status(own, first, again), [True, True, True, True])        # the node under another id
+        self.assertEqual(status(self.CHAINED, first, second), [True, True, True, True])   # no shot has a value
+
+    # ---- weights that the node cannot tell apart stop the run
+    def _refused(self, model, name, probe, *said):
+        before = (model.patches_uuid, {k: list(v) for k, v in model.patches.items()})
+        with patch.object(SL, "_lora_file", lambda n: ("/loras/" + n, 5.0)), patch.object(SL, "_lora_probe", probe):
+            for _ in range(2):                                   # the next Queue stops again: nothing was remembered
+                with self.assertRaises(ValueError) as e:
+                    SL.BFSShotLoraStrength().apply(model, {"index": 4, "lora_strength": 0.8}, name)
+                for text in ("shot 5", "0.8", "'%s'" % name) + said:
+                    self.assertIn(text, str(e.exception))
+        self.assertEqual((model.patches_uuid, {k: list(v) for k, v in model.patches.items()}), before)
+        self.assertEqual(SL._LORA_UUIDS, {})
+        return str(e.exception)
+
+    def test_weights_that_are_on_the_model_twice_stop_the_run(self):
+        again = lambda m, path: m.clone().add(_lora_weights(1, self.SWAP), 1.0).patches
+        twice = _Patcher().add(_lora_weights(1, self.SWAP), 0.5).add(_lora_weights(1, self.SWAP), 0.3)   # (c) loaded twice
+        self._refused(twice, "swap.safetensors", again, "more than once", "2 of 2 weights", "Load these weights once")
+        self.assertEqual(SL._LORA_SITES, {})
+        self._refused(twice, "copy.safetensors", again, "more than once", "2 of 2 weights")              # (b) a copy of it
+        # (a) another loaded LoRA holds one of its layers: neither can be set
+        derived = lambda: {"b.weight": _lora_weights(1, self.SWAP)["b.weight"], "c.weight": _lora_weights(5, ["c.weight"])["c.weight"]}
+        shared = _Patcher().add(_lora_weights(1, self.SWAP), 1.0).add(derived(), 0.6)
+        self._refused(shared, "derived.safetensors", lambda m, path: m.clone().add(derived(), 1.0).patches, "more than once", "1 of 2 weights")
+        self._refused(shared, "swap.safetensors", again, "more than once", "1 of 2 weights")
+        self.assertEqual(SL._LORA_SITES, {})
+        # the same when both loaders are at ONE strength (where a guess by strength could not even be made)
+        level = _Patcher().add(_lora_weights(1, self.SWAP), 1.0).add(_lora_weights(1, self.SWAP), 1.0)
+        self._refused(level, "swap.safetensors", again, "more than once", "2 of 2 weights")
+        level = _Patcher().add(_lora_weights(1, self.SWAP), 1.0).add(derived(), 1.0)
+        self._refused(level, "swap.safetensors", again, "more than once", "1 of 2 weights")
+        self._refused(level, "derived.safetensors", lambda m, path: m.clone().add(derived(), 1.0).patches, "more than once", "1 of 2 weights")
+        self.assertEqual(SL._LORA_SITES, {})
+        # control: two LoRAs on the same key with other weights are told apart, as before
+        model = self._models()
+        with patch.object(SL, "_lora_file", lambda n: ("/loras/" + n, 5.0)), patch.object(SL, "_lora_probe", again):
+            out = SL.BFSShotLoraStrength().apply(model, {"index": 4, "lora_strength": 0.8}, "swap.safetensors")[0]
+        self.assertEqual({k: [e[0] for e in v] for k, v in out.patches.items()},
+                         {"a.weight": [0.8], "b.weight": [0.8, 1.0], "c.weight": [1.0]})
+        # a file that is partly missing and partly there twice: it is 'not on the model'
+        SL._LORA_SITES.clear()
+        SL._LORA_UUIDS.clear()
+        odd =_Patcher().add({"a.weight": _lora_weights(1, self.SWAP)["a.weight"]}, 1.0).add({"a.weight": _lora_weights(1, self.SWAP)["a.weight"]}, 0.5)
+        self._refused(odd, "swap.safetensors", again, "is not on the model", "found 1 of 2 weights")
+
+    def test_a_lora_at_a_strength_per_layer_stops_the_run(self):
+        swap = _lora_weights(1, self.SWAP)
+        blocks = _Patcher().add({"a.weight": swap["a.weight"]}, 1.0).add({"b.weight": swap["b.weight"]}, 0.5)
+        again = lambda m, path: m.clone().add(_lora_weights(1, self.SWAP), 1.0).patches
+        self._refused(blocks, "swap.safetensors", again, "several strengths", "(0.5, 1)", "normal LoRA loader")
+        close = _Patcher().add({"a.weight": swap["a.weight"]}, 1.0).add({"b.weight": swap["b.weight"]}, 0.96)
+        self._refused(close, "swap.safetensors", again, "several strengths", "(0.96, 1)")
+        many = _Patcher()
+        for i in range(6):
+            many.add({f"k{i}.weight": _lora_weights(1, ["x"])["x"]}, 0.1 * (i + 1))
+        six = lambda m, path: m.clone().add({f"k{i}.weight": _lora_weights(1, ["x"])["x"] for i in range(6)}, 1.0).patches
+        self._refused(many, "six.safetensors", six, "(0.1, 0.2, 0.3, 0.4, ...)")
+        never = lambda *a, **k: self.fail("nothing is read for a shot without its own value")
+        with patch.object(SL, "_lora_file", never), patch.object(SL, "_lora_probe", never):
+            self.assertIs(SL.BFSShotLoraStrength().apply(blocks, {"index": 0}, "swap.safetensors")[0], blocks)
+        # one node after another on the same LoRA and value: the second finds one strength and has nothing to do
+        model = self._models()
+        with patch.object(SL, "_lora_file", lambda n: ("/loras/" + n, 5.0)), patch.object(SL, "_lora_probe", again):
+            first = SL.BFSShotLoraStrength().apply(model, {"index": 0, "lora_strength": 0.7}, "swap.safetensors")[0]
+            self.assertIs(SL.BFSShotLoraStrength().apply(first, {"index": 0, "lora_strength": 0.7}, "swap.safetensors")[0], first)
+
+    # ---- after the review: what the planner, Repack and the probe really do
+    def _planner(self, segs, graph, run="queue"):
+        """BFSShotPlanner.plan_shots end to end (the video is not read): its outputs, what it printed, the signatures
+        it wrote for the run."""
+        import contextlib
+        import copy
+        import io
+        import json
+        if not hasattr(self, "_video"):
+            self._video = os.path.join(tempfile.mkdtemp(dir=_TMP), "x.mp4")
+            open(self._video, "wb").close()
+        A = {"fps": 24.0, "n": 240, "score": [0.0] * 240, "raw": [0.0] * 240, "width": 960, "height": 544, "n_src": 240, "fps_src": 24.0}
+        plan = json.dumps({"video": "x.mp4", "bounds": [60, 120, 180], "global_prompt": "Swap.", "segs": segs, "run": run,
+                           "audio_mode": "silent", "shot_cache": "temp"})
+        frames = lambda path, idx, size: [np.zeros(((size or (960, 544))[1], (size or (960, 544))[0], 3), np.uint8) for _ in idx]
+        said = io.StringIO()
+        with patch.object(SL, "_input_path", lambda name: self._video), patch.object(SL, "analyze", lambda path, fps: A), \
+                patch.object(SL, "find_cuts", lambda path, analysis, det, sens: ([], "stub")), \
+                patch.object(SL, "_read_frames", frames), contextlib.redirect_stdout(said):
+            out = SL.BFSShotPlanner().plan_shots(plan, graph=copy.deepcopy(graph), node_id="1")
+            rid = SL.run_key(SL._load_plan(plan), self._video)
+            sigs = (SL.run_state(rid).get("cur") or {}).get("sigs") if run == "queue" else None
+        return out, said.getvalue(), sigs
+
+    @staticmethod
+    def _workflow(node=False, feeds=True):
+        g = {"1": {"class_type": "BFSShotPlanner", "inputs": {"plan": "{}"}},
+             "2": {"class_type": "BFSShotUnpack", "inputs": {"shot": ["1", 0]}},
+             "5": {"class_type": "UNETLoader", "inputs": {"unet_name": "h3.safetensors"}},
+             "6": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["5", 0], "lora_name": "swap.safetensors", "strength_model": 1}},
+             "7": {"class_type": "KSampler", "inputs": {"model": ["6", 0], "latent": ["2", 0], "seed": 1}},
+             "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0]}},
+             "10": {"class_type": "BFSShotJoin", "inputs": {"images": ["8", 0], "shots": ["2", 10], "crossfade": 4}}}
+        if node:
+            g["20"] = {"class_type": "BFSShotLoraStrength", "inputs": {"model": ["6", 0], "shot": ["2", 10], "lora_name": "swap.safetensors"}}
+            if feeds:
+                g["7"]["inputs"]["model"] = ["20", 0]
+            else:
+                g["30"] = {"class_type": "PreviewAny", "inputs": {"x": ["20", 0]}}
+        return g
+
+    def test_the_planner_run_end_to_end(self):
+        none, own = [{}, {}, {}, {}], [{"lora_strength": 0.8}, {}, {"lora_strength": "1.5"}, {}]
+        unused = "own LoRA strength on shots 1, 3, but no BFS Shot LoRA Strength node feeds BFS Shot Join: the value is not used"
+        out0, said0, base = self._planner(none, self._workflow())
+        self.assertEqual(len(base), 4)
+        self.assertNotIn("LoRA", said0 + out0[6])
+        self.assertIsNone(out0[0][0]["lora_strength"])
+        self.assertEqual(self._planner(none, self._workflow(node=True))[2], base)        # the node, no value: nothing
+        _, said, sigs = self._planner(own, self._workflow())                             # values, no node: not used
+        self.assertEqual(sigs, base)
+        self.assertIn(unused, said)
+        _, said, sigs = self._planner(own, self._workflow(node=True, feeds=False))       # a node that feeds no shot
+        self.assertEqual(sigs, base)
+        self.assertIn(unused, said)
+        _, said, sigs = self._planner([{}, {"lora_strength": 0.5}, {}, {}], self._workflow())
+        self.assertIn("own LoRA strength on shot 2, but no", said)
+        out, said, sigs = self._planner(own, self._workflow(node=True))                  # values and the node
+        self.assertEqual([a == b for a, b in zip(sigs, base)], [False, True, False, True])
+        self.assertNotIn("not used", said)
+        shot = out[0][0]
+        self.assertEqual((shot["index"], shot["lora_strength"], shot["inpaint_strength"]), (0, 0.8, 1.0))
+        self.assertTrue(out[6].splitlines()[-1].endswith(" LoRA 0.8"), out[6])
+        self.assertEqual(self._planner(own, self._workflow(node=True))[2], sigs)         # stable
+        zero = self._planner([{"lora_strength": 0}, {}, {}, {}], self._workflow(node=True))
+        self.assertTrue(zero[0][6].splitlines()[-1].endswith(" LoRA 0"), zero[0][6])
+        self.assertNotIn(zero[2][0], (base[0], sigs[0]))
+        auto = self._planner(own, self._workflow(node=True), run="auto")[0]              # all shots at once: no signature
+        self.assertEqual([s["lora_strength"] for s in auto[0]], [0.8, None, 1.5, None])
+        self.assertEqual([line.endswith((" LoRA 0.8", " LoRA 1.5")) for line in auto[6].splitlines()[1:]], [True, False, True, False])
+
+    def test_repack_keeps_the_shots_value(self):
+        shot = dict(_shot(0, 0, 20), frames=torch.zeros(22, 8, 8, 3), width=8, height=8, refs=[], prompt="p", lora_strength=0.8)
+        for kw in ({}, {"prompt": ["another prompt"]}, {"guide_frames": [torch.ones(22, 8, 8, 3)]}):
+            out = SL.BFSShotRepack().repack([shot], **kw)[0][0]
+            self.assertIsNot(out, shot)
+            self.assertEqual(out["lora_strength"], 0.8, kw)
+        model = self._models()
+        calls, probe = self._probes()
+        with patch.object(SL, "_lora_file", lambda name: ("/loras/" + name, 5.0)), patch.object(SL, "_lora_probe", probe):
+            repacked = SL.BFSShotRepack().repack([shot], prompt=["another prompt"])[0][0]
+            got = SL.BFSShotLoraStrength().apply(model, repacked, "swap.safetensors")[0]
+        self.assertEqual([e[0] for e in got.patches["a.weight"]], [0.8])
+
+    def test_the_probe_reads_the_file_as_comfyuis_loader_does(self):
+        calls = []
+
+        class Loaded:
+            patches = {"k": ["entry"]}
+        utils, sd, comfy = types.ModuleType("comfy.utils"), types.ModuleType("comfy.sd"), types.ModuleType("comfy")
+        utils.load_torch_file = lambda path, safe_load=False: calls.append(("file", path, safe_load)) or {"w": 1}
+        sd.load_lora_for_models = lambda model, clip, lora, sm, sc: calls.append(("load", model, clip, lora, sm, sc)) or (Loaded(), None)
+        comfy.sd, comfy.utils = sd, utils
+        with patch.dict(sys.modules, {"comfy": comfy, "comfy.sd": sd, "comfy.utils": utils}):
+            self.assertEqual(SL._lora_probe("MODEL", "/loras/x.safetensors"), {"k": ["entry"]})
+        self.assertEqual(calls, [("file", "/loras/x.safetensors", True), ("load", "MODEL", None, {"w": 1}, 1.0, 0)])
+        f = Path(tempfile.mkdtemp(dir=_TMP)) / "x.safetensors"
+        f.write_bytes(b"x")
+        where = lambda kind, name: str(f) if (kind, name) == ("loras", "x.safetensors") else None
+        with patch.object(SL.folder_paths, "get_full_path_or_raise", where, create=True):
+            self.assertEqual(SL._lora_file("x.safetensors"), (str(f), os.path.getmtime(f)))
+
+    def test_the_panel_counts_the_nodes_when_they_can_have_changed(self):
+        src = _panel_src()
+        self.assertIn("io.setPlan(JSON.stringify(plan)); refreshLoraNodes();", _panel_line(src, "const save = "))
+        self.assertEqual(src.count("  watch(tab, refreshLoraNodes);"), 1)
+        self.assertIn("load(); analyze(); progress(); refreshLoraNodes(); }", _panel_line(src, "io.expose({ reload:"))
+        self.assertEqual(src.count("setTimeout(refreshLoraNodes, 1500);"), 1)
+        self.assertIn("refreshVram(); refreshLoraNodes(); raf =", src)
+        # a shot split in two keeps the value on both halves (the whole seg is copied)
+        self.assertEqual(src.count("plan.segs.splice(i + 1, 0, { ...(plan.segs[i] || {}) });"), 1)
+        view = (ROOT / "web/js/shotloop/view_shots.js").read_text(encoding="utf-8")
+        self.assertIn('s.lora_strength != null ? bdg("🎚 " + Number(s.lora_strength).toFixed(2), "on",', view)   # 0 shows

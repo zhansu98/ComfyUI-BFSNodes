@@ -123,6 +123,24 @@ const store = {   // per-browser UI conveniences (never the plan itself)
   get: (k, d) => { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } },
 };
+// how many active BFS Shot LoRA Strength nodes the workflow has (the root graph, the graph on screen, the planner's
+// own graph and their subgraphs), for the check on a shot that has its own LoRA strength; -1 when it cannot be told
+function loraNodesIn(app, node) {
+  try {
+    const seen = new Set(); let count = 0;
+    const visit = g => {
+      if (!g || seen.has(g)) return;
+      seen.add(g);
+      for (const n of g.nodes ?? g._nodes ?? []) {
+        if (!n || n.mode === 2 || n.mode === 4) continue;   // muted or bypassed: not in the queued workflow
+        if ((n.comfyClass ?? n.type) === "BFSShotLoraStrength") count++;
+        if (n.subgraph) visit(n.subgraph);
+      }
+    };
+    visit(app.rootGraph); visit(app.graph); visit(node?.graph);
+    return seen.size ? count : -1;
+  } catch { return -1; }
+}
 // the loader wired to this planner's vlm input, as ComfyUI would run it ({class_type, inputs, slot}), so the server can
 // load the VLM for the panel's buttons before the workflow has run once; null when nothing (active) is connected.
 // Read from this node's own link, not by serializing the whole graph (other widgets' hooks would run on every click);
@@ -204,6 +222,10 @@ function Panel(io) {
   const targetCrop = ref({});    // "start-end" -> data URL of the subject the description was made from
   const tab = ref(store.get("bfs.shotloop.tab", "shots"));
   watch(tab, v => store.set("bfs.shotloop.tab", v));
+  // BFS Shot LoRA Strength nodes in the workflow (-1: not known), read when the plan is edited or a tab is opened
+  const loraNodes = ref(-1);
+  const refreshLoraNodes = () => { try { loraNodes.value = io.loraNodes ? io.loraNodes() : -1; } catch { loraNodes.value = -1; } };
+  watch(tab, refreshLoraNodes);
   const tour = ref(0); // opened only by the user's Tour button; never shown automatically
   // what "Copy to other shots" copies (remembered per browser)
   const copyOpts = reactive(store.get("bfs.shotloop.copy", { ref: true, prompt: false, mask_text: false, points: false, crop: false,
@@ -261,7 +283,7 @@ function Panel(io) {
     plan.global_color_guide_ref1 = pictureColor(plan, 1); plan.global_color_guide_ref2 = pictureColor(plan, 2);
     plan.segs.forEach(m => { if (m) { m.refs = refList(m.refs); [m.ref = "", m.ref2 = ""] = m.refs; } });
   };
-  const save = () => { syncRefs(); io.setPlan(JSON.stringify(plan)); clearTimeout(progTimer); progTimer = setTimeout(() => progress(), 400); };
+  const save = () => { syncRefs(); io.setPlan(JSON.stringify(plan)); refreshLoraNodes(); clearTimeout(progTimer); progTimer = setTimeout(() => progress(), 400); };
 
   const n = computed(() => (an.value ? an.value.n : 0));      // the whole video on the timeline
   // the part the plan works on [lo, hi): start / end (0 = the end), then "max total seconds" counted from the start
@@ -292,6 +314,7 @@ function Panel(io) {
                  color_guide_opacity: m.color_guide_opacity ?? 0.35, regions: markRegions(m),
                  crop: !!m.crop, inpaint: !!m.inpaint, paste: !!m.paste, pasteText: m.paste_text || "", strength: m.strength ?? 1, mask: m.mask || {}, target: m.target || "",
                  look_note: m.look_note || "", look_note_for: m.look_note_for || "",
+                 lora_strength: m.lora_strength ?? null,   // its own LoRA strength (BFS Shot LoRA Strength); null: the loader's
                  extMask: !!plan.mask_video || !!(plan.track?.points?.length), trackMask: !!(plan.track?.points?.length) });
     }
     out.forEach(s => { s.names = shotRefNames(s.refs, plan.global_refs); [s.ref = "", s.ref2 = ""] = s.refs; });
@@ -391,6 +414,7 @@ const meta = i => { while (plan.segs.length <= i) plan.segs.push({}); return pla
       if ((s.crop || s.inpaint || s.paste) && !hasMask(s)) add("warn", `${modeName(s)} needs a mask (text, points or a mask video; or the planner's mask input)`);
       if (hasMask(s) && maskPrev.value[segKey(s)]?.empty) add("warn", "the mask preview found nothing");
       if (/\{target\}/.test(p) && !s.target) add("warn", "the prompt uses {target} but the shot has no target description");
+      if (s.lora_strength != null && loraNodes.value === 0) add("warn", "has its own LoRA strength, but the workflow has no BFS Shot LoRA Strength node: the value is not used (add the node after your LoRA loaders)");
       if (/\{details/.test(p) && !detailsOf(s, p) && !plan.vlm_cfg?.enabled) add("info", "the prompt uses {details} but its pictures have no description yet");
       if (/\{details2?\}/.test(p) && (plan.vlm_cfg?.describe_preset || "short") !== "short")
         add("warn", "{details} sits inside a sentence of the prompt: use the 'short' describe preset (Prompts & refs), the other presets write a paragraph");
@@ -440,6 +464,7 @@ const meta = i => { while (plan.segs.length <= i) plan.segs.push({}); return pla
           // your note about the shot's source stays with the shot's number, like its request, with the frames it was
           // typed for (the panel marks a note whose shot now covers other frames)
           look_note: keep[i]?.look_note || "", look_note_for: keep[i]?.look_note_for || "",
+          ...(keep[i]?.lora_strength != null ? { lora_strength: keep[i].lora_strength } : {}),
           color_guide: !!keep[i]?.color_guide, color_guide_picture: keep[i]?.color_guide_picture || 1, color_guide_opacity: keep[i]?.color_guide_opacity ?? 0.35,
           color_guide_regions: (keep[i]?.color_guide_regions || []).map(r => ({ ...r })) }));
         sel.value = 0; save();
@@ -868,6 +893,8 @@ const meta = i => { while (plan.segs.length <= i) plan.segs.push({}); return pla
     removeCut(sel.value);
   };
   const setMeta = (i, k, v) => { meta(i)[k] = v; save(); };
+  // a shot's own LoRA strength: the key exists only when set (a plan that does not use it never gets it)
+  const setLoraStrength = (i, v) => { const x = typeof v === "string" && !v.trim() ? NaN : Number(v ?? NaN); if (!Number.isFinite(x)) delete meta(i).lora_strength; else meta(i).lora_strength = Math.round(Math.min(2, Math.max(0, x)) * 100) / 100; save(); };
   const setMode = (i, mode) => { const m = MODES.find(x => x[0] === mode); Object.assign(meta(i), { crop: m[2], inpaint: m[3], paste: m[4] }); save(); };
   const drag = (k, ev) => {
     ev.preventDefault(); ev.stopPropagation();
@@ -947,7 +974,8 @@ const meta = i => { while (plan.segs.length <= i) plan.segs.push({}); return pla
   };
   const onNext = e => { onProg(e); if (plan.run === "queue" && plan.auto_continue) setTimeout(() => app.queuePrompt(0, 1), 300); };
   onMounted(() => {
-    load(); refreshFiles(); analyze(); progress(); refreshVram(); raf = requestAnimationFrame(loop);
+    load(); refreshFiles(); analyze(); progress(); refreshVram(); refreshLoraNodes(); raf = requestAnimationFrame(loop);
+    setTimeout(refreshLoraNodes, 1500);   // the planner may be created before the other nodes of a workflow being loaded
     if (!plan.video) tab.value = "video";
     api.addEventListener("bfs-shotloop-progress", onProg); api.addEventListener("bfs-shotloop-next", onNext);
     api.addEventListener("bfs-shotloop-vlm", onVlm);
@@ -956,7 +984,7 @@ const meta = i => { while (plan.segs.length <= i) plan.segs.push({}); return pla
     clock = setInterval(() => { if (busy.value || modal.busy) now.value = Date.now(); }, 500);
   });
   onBeforeUnmount(() => { cancelAnimationFrame(raf); api.removeEventListener("bfs-shotloop-progress", onProg); api.removeEventListener("bfs-shotloop-next", onNext); api.removeEventListener("bfs-shotloop-vlm", onVlm); api.removeEventListener("bfs-shotloop-autoprompt", onAutoPrompt); api.removeEventListener("bfs-shotloop-status", onStatus); clearInterval(clock); });
-  io.expose({ reload: () => { load(); analyze(); progress(); } });
+  io.expose({ reload: () => { load(); analyze(); progress(); refreshLoraNodes(); } });   // after a workflow loaded: its nodes exist now
 
   // 🧠 the memory status at the top: the plan's biggest shot against the biggest one that ran on this GPU
   const kTok = n => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)}k` : `${n}`);
@@ -1048,6 +1076,7 @@ const meta = i => { while (plan.segs.length <= i) plan.segs.push({}); return pla
     frameAt, thumbFor, playShot, playAll, stop, seek, setRef, putRefs, uploadRef, dropRefs, pictures, describable, keptPictureDetails, describePictures, setPictureDetail, setPictureCfg,
     setMarkPicture, addMarkRegion, setMarkRegion, removeMarkRegion, setPictureColor,
     autoFor, writtenOf, lockedOf, seenOf, setAuto, setWritten, setLock, writePrompts, setLook, setLookNote, lookChangedOf, motionFailedOf, motionSaidOf,
+    setLoraStrength, loraNodes,
   };
 
   return () => {
@@ -1195,6 +1224,7 @@ app.registerExtension({
         setPlan: v => { if (planWidget) planWidget.value = v; node.graph?.setDirtyCanvas(true); },
         expose: o => Object.assign(handle, o),
         vlmSource: () => vlmSourceOf(node),
+        loraNodes: () => loraNodesIn(app, node),
       }),
     }).mount(host);
     if (planWidget) {
