@@ -5006,7 +5006,6 @@ class TokenLimitsTest(unittest.TestCase):
         self.assertEqual(common.count('"' + tip + '"'), 2)   # the tip and its entry in TEXT
         self.assertRegex(common, re.escape('"' + tip + '": [') + r'"Tamanho[^"]+", "Longitud[^"]+", "VLM [^"]+"\],')
         self.assertNotIn("Longest VLM answer. Raise it for long descriptions.", common)
-        self.assertIn('version = "1.127.0"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         src = _panel_src()
         helper = src[src.index("function sourceLook"):src.index("const viewUrl")]
         old = {"motion": "auto", "detail": 0, "side": 0, "video": "", "shot": "", "writer": "full"}   # as 1.126.0 did
@@ -5044,3 +5043,153 @@ class TokenLimitsTest(unittest.TestCase):
                     plans)
         want = [SL.look_settings(p) for p in plans]
         self.assertEqual(got, [{k: w[k] for k in AUTO_TOKENS} for w in want])
+
+
+class RedoOnlyThatShotTest(unittest.TestCase):
+    """Redo with 'only that shot': the shots after it keep their takes, and the status says so before the run
+    (1.127.1: it showed them as running next, although the join keeps them)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+        self.plan = {"video": "test.mp4"}
+        # three shots of one take: 1 continues from 0, 2 from 1
+        self.state = {"done": [0, 1, 2], "count": 3, "sig": {"0": "a", "1": "b", "2": "c"},
+                      "gen": {"0": "g0", "1": "g1", "2": "g2"}, "from": {"0": "", "1": "g0", "2": "g1"},
+                      "cur": {"sigs": ["a", "b", "c"], "prev": [False, True, True]}}
+        for i in range(3):
+            (self.directory / f"shot_{i:04d}.pt").write_bytes(b"saved take")
+        for name, value in (("_input_path", lambda _: "video"), ("run_key", lambda *_: "test"),
+                            ("run_dir", lambda *a, **kw: str(self.directory))):
+            patcher = patch.object(SL, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        SL.save_state("test", self.state)
+
+    def stored(self, index, sig, take):
+        """What BFS Shot Join records when the shot is stored again, then the status."""
+        st = SL.run_state("test")
+        SL.record_take(st, index, sig, st["gen"].get(str(index - 1), "") if index else "", 3, take)
+        SL.save_state("test", st)
+        return SL.cache_status(self.plan)
+
+    def test_the_shots_after_it_are_shown_as_kept(self):
+        result = SL.redo_shots(self.plan, [0], cascade=False)
+        self.assertEqual(result["ok"], [False, True, True])
+        self.assertEqual((result["redo"], result["done"]), ([0], 2))
+        # with the shots that continue from it (the default), they all run
+        self.assertEqual(SL.redo_shots(self.plan, [0], cancel=True)["ok"], [True, True, True])
+        self.assertEqual(SL.redo_shots(self.plan, [0])["ok"], [False, False, False])
+
+    def test_what_the_card_shows_before_and_after_the_take_is_recorded(self):
+        import copy
+        for cascade, before, after in ((False, [False, True, True], [True, True, True]),
+                                       (True, [False, False, False], [True, False, False])):
+            SL.save_state("test", copy.deepcopy(self.state))
+            self.assertEqual(SL.redo_shots(self.plan, [0], cascade=cascade)["ok"], before)
+            result = self.stored(0, "a", "new")
+            self.assertEqual(result["ok"], after)
+            self.assertEqual(result["redo"], [])
+            st = SL.run_state("test")
+            self.assertEqual(st["from"]["1"], "new" if not cascade else "g0")
+            self.assertNotIn("0", st.get("keep_next", {}))
+
+    def test_a_shot_in_the_middle(self):
+        self.assertEqual(SL.redo_shots(self.plan, [1], cascade=False)["ok"], [True, False, True])
+        self.assertEqual(self.stored(1, "b", "new")["ok"], [True, True, True])
+        self.assertEqual(SL.run_state("test")["from"], {"0": "", "1": "g0", "2": "new"})
+
+    def test_only_the_next_shots_own_reasons_still_count(self):
+        SL.redo_shots(self.plan, [0], cascade=False)
+        st = SL.run_state("test")
+        st["cur"]["sigs"][1] = "its prompt changed"          # shot 1 has to run for its own reason: 2 follows it
+        SL.save_state("test", st)
+        self.assertEqual(SL.cache_status(self.plan)["ok"], [False, False, False])
+        st["cur"]["sigs"][1] = "b"
+        os.remove(self.directory / "shot_0001.pt")            # its file is gone
+        SL.save_state("test", st)
+        self.assertEqual(SL.cache_status(self.plan)["ok"], [False, False, False])
+
+    def test_a_next_shot_never_stored_is_not_kept(self):
+        st = SL.run_state("test")
+        st["done"] = [0]
+        st["from"] = {"0": ""}
+        SL.save_state("test", st)
+        self.assertEqual(SL.redo_shots(self.plan, [0], cascade=False)["ok"], [False, False, False])
+
+    def test_a_next_shot_without_a_recorded_origin_is_not_kept(self):
+        st = SL.run_state("test")
+        del st["from"]["1"]                                   # e.g. stored by a version that did not record it
+        SL.save_state("test", st)
+        self.assertEqual(SL.redo_shots(self.plan, [0], cascade=False)["ok"], [False, False, False])
+        self.assertEqual(self.stored(0, "a", "new")["ok"], [True, False, False])   # as shown: the join links nothing
+        st = SL.run_state("test")                             # nor when neither take was ever recorded
+        st["gen"].pop("0")
+        st["redo"], st["keep_next"], st["done"] = {}, {"0": True}, [1, 2]
+        SL.save_state("test", st)
+        self.assertEqual(SL.cache_status(self.plan)["ok"], [False, False, False])
+        self.assertEqual(self.stored(0, "a", "newer")["ok"], [True, False, False])   # and the join links nothing
+        self.assertNotIn("1", SL.run_state("test")["from"])
+
+    def test_with_the_shots_that_continue_each_runs_from_the_new_take(self):
+        self.assertEqual(SL.redo_shots(self.plan, [0])["ok"], [False, False, False])
+        self.assertEqual(self.stored(0, "a", "n0")["ok"], [True, False, False])
+        self.assertEqual(self.stored(1, "b", "n1")["ok"], [True, True, False])
+        self.assertEqual(SL.run_state("test")["from"], {"0": "", "1": "n0", "2": "g1"})
+        self.assertEqual(self.stored(2, "c", "n2")["ok"], [True, True, True])
+
+    def test_a_next_shot_already_waiting_is_kept_too_and_the_card_shows_it(self):
+        # shot 1 ran again (its settings changed, or 'and the shots that continue from it'), then the run stopped:
+        # shots 2 and 3 wait
+        SL.redo_shots(self.plan, [0])
+        self.assertEqual(self.stored(0, "a", "n0")["ok"], [True, False, False])
+        # 'only that shot' on shot 1 now keeps them, as the run always did: the card says so at the click
+        self.assertEqual(SL.redo_shots(self.plan, [0], cascade=False)["ok"], [False, True, True])
+        self.assertEqual(SL.redo_shots(self.plan, [0], cancel=True)["ok"], [True, False, False])   # Undo: they wait again
+        self.assertEqual(SL.redo_shots(self.plan, [0], cascade=False)["ok"], [False, True, True])
+        self.assertEqual(self.stored(0, "a", "n1")["ok"], [True, True, True])
+        self.assertEqual(SL.run_state("test")["from"]["1"], "n1")
+        self.assertNotIn("0", SL.run_state("test").get("keep_next", {}))
+        # a kept shot can be sent to run: its own redo
+        self.assertEqual(SL.redo_shots(self.plan, [1])["ok"], [True, False, False])
+
+    def test_two_shots_and_the_last_shot(self):
+        self.assertEqual(SL.redo_shots(self.plan, [0, 1], cascade=False)["ok"], [False, False, True])
+        self.assertEqual(self.stored(0, "a", "n0")["ok"], [True, False, True])   # 3 is linked when 2 is stored
+        self.assertEqual(self.stored(1, "b", "n1")["ok"], [True, True, True])
+        self.assertEqual(SL.run_state("test")["from"], {"0": "", "1": "n0", "2": "n1"})
+        self.assertEqual(SL.redo_shots(self.plan, [2], cascade=False)["ok"], [True, True, False])
+        self.assertEqual(self.stored(2, "c", "n2")["ok"], [True, True, True])
+        self.assertEqual(SL.run_state("test").get("keep_next", {}), {})
+
+    def test_the_take_is_recorded_with_its_signature_origin_and_count(self):
+        st = SL.run_state("test")
+        st["cur"]["sigs"][0] = "a2"                           # shot 1's settings changed: it runs
+        SL.save_state("test", st)
+        self.assertEqual(SL.cache_status(self.plan)["ok"], [False, False, False])
+        st = SL.run_state("test")
+        SL.record_take(st, 0, "a2", "", 7, "n0")
+        self.assertEqual((st["sig"]["0"], st["gen"]["0"], st["from"]["0"], st["count"]), ("a2", "n0", "", 7))
+        SL.save_state("test", st)
+        self.assertEqual(SL.cache_status(self.plan)["ok"], [True, False, False])
+        st = SL.run_state("test")
+        SL.record_take(st, 1, "b", "n0", 7, "n1")
+        self.assertEqual((st["sig"]["1"], st["gen"]["1"], st["from"]["1"]), ("b", "n1", "n0"))
+        # BFS Shot Join hands them over in that order
+        join = Path(SL.__file__).read_text(encoding="utf-8")
+        self.assertEqual(join.count('record_take(st, i, shot.get("sig", ""), shot.get("prev_gen", ""), shot["count"], take)'), 1)
+
+    def test_undo_restores_the_selection(self):
+        SL.redo_shots(self.plan, [0], cascade=False)
+        result = SL.redo_shots(self.plan, [0], cancel=True)
+        self.assertEqual((result["ok"], result["redo"]), ([True, True, True], []))
+        self.assertNotIn("0", SL.run_state("test").get("keep_next", {}))
+
+    def test_the_docs_say_it(self):
+        root = Path(SL.__file__).parent
+        docs = " ".join((root / "web/js/docs/BFSShotPlanner.md").read_text(encoding="utf-8").split())
+        self.assertIn("Tick *↻ redoes only that shot* to keep the next shots as they are: they stay 💾 in the card", docs)
+        self.assertIn("The tick counts when ↻ is clicked", docs)
+        self.assertIn("A next shot that was already ⏳ is kept too and turns 💾 at the click: click ↻ on it if it should run.", docs)
+        self.assertIn('version = "1.127.1"', (root / "pyproject.toml").read_text(encoding="utf-8"))

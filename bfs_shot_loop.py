@@ -4145,18 +4145,38 @@ def uses_previous(seg: dict) -> bool:
 
 
 def shot_status(st: dict, d: str) -> list[bool]:
-    """Per shot of the last plan the planner saw (st['cur']): stored and still valid. A shot is valid when it was
-    stored with the same signature and, if it continues from the previous shot, from that shot's current take."""
+    """Per shot of the last plan the planner saw (st['cur']): stored and still valid, i.e. the next Queues do not
+    generate it. A shot is valid when it was stored with the same signature and, if it continues from the previous
+    shot, from that shot's current take. One case more: the previous shot runs again 'only that shot' (keep_next), and
+    record_take then gives this shot the new take as the one it continues from, so it keeps its own."""
     cur = st.get("cur") or {}
     sigs, prev = cur.get("sigs") or [], cur.get("prev") or []
     done, sig, gen, frm = set(st.get("done", [])), st.get("sig", {}), st.get("gen", {}), st.get("from", {})
+    keep = st.get("keep_next") or {}
     ok: list[bool] = []
     for i, sg in enumerate(sigs):
         good = i in done and sig.get(str(i)) == sg and os.path.exists(os.path.join(d, f"shot_{i:04d}.pt"))
         if good and i > 0 and i < len(prev) and prev[i]:
-            good = ok[i - 1] and frm.get(str(i)) == gen.get(str(i - 1))
+            if ok[i - 1]:
+                good = frm.get(str(i)) == gen.get(str(i - 1))
+            else:   # the previous shot runs first: this one is kept only when that run links it (record_take)
+                good = bool(keep.get(str(i - 1))) and str(i) in frm
         ok.append(good)
     return ok
+
+
+def record_take(st: dict, i: int, sig: str, prev_gen: str, count: int, take: str) -> None:
+    """A shot was stored: its new take in the run's state (what it was made from, its signature). Redo 'only that
+    shot' (keep_next): the next shot keeps its take, now counted as continuing from this one."""
+    st.get("redo", {}).pop(str(i), None)
+    if i not in st.setdefault("done", []):
+        st["done"].append(i)
+    st["count"] = count
+    st.setdefault("sig", {})[str(i)] = sig
+    st.setdefault("gen", {})[str(i)] = take
+    st.setdefault("from", {})[str(i)] = prev_gen
+    if st.get("keep_next", {}).pop(str(i), None) and str(i + 1) in st.get("from", {}):
+        st["from"][str(i + 1)] = take
 
 
 # a stored shot: shot_NNNN.pt (its info, small) + shot_NNNN.mkv (its frames), in the format of the plan's "Shot
@@ -5856,16 +5876,8 @@ class BFSShotJoin:
                    shot.get("shot_storage") or "lossless")
         st = run_state(rid)
         i = int(shot["index"])
-        st.get("redo", {}).pop(str(i), None)
-        if i not in st["done"]:
-            st["done"].append(i)
-        st["count"] = shot["count"]
         take = hashlib.sha1(f"{rid}:{i}:{time.time()}".encode()).hexdigest()[:10]   # this take of the shot
-        st.setdefault("sig", {})[str(i)] = shot.get("sig", "")
-        st.setdefault("gen", {})[str(i)] = take
-        st.setdefault("from", {})[str(i)] = shot.get("prev_gen", "")
-        if st.get("keep_next", {}).pop(str(i), None) and str(i + 1) in st.get("from", {}):
-            st["from"][str(i + 1)] = take   # Redo "only this shot": the next shot keeps its take
+        record_take(st, i, shot.get("sig", ""), shot.get("prev_gen", ""), shot["count"], take)
         save_state(rid, st)
         if st.get("cur"):   # stored and valid shots of the current plan (a new take invalidates the shots after it)
             ok = shot_status(st, d)

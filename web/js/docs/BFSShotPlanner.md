@@ -141,7 +141,10 @@ card manages them.
   shot again. The join's own settings (crossfade, comparison) don't. A seed set to *randomize* changes on every Queue,
   so every Queue then runs every shot; fix the seed to keep the stored shots.
 - **↻ Redo** a shot (Stored shots card): it runs again on the next Queue, and the shots that continue from it run
-  after it. Tick *↻ redoes only that shot* to keep the next shots as they are (the seam after it may then not match).
+  after it (they turn ⏳ with it). Tick *↻ redoes only that shot* to keep the next shots as they are: they stay 💾 in
+  the card (since 1.127.1; before, the card showed them ⏳ although they were kept), and the seam after the redone shot
+  may then not match. A next shot that was already ⏳ is kept too and turns 💾 at the click: click ↻ on it if it
+  should run. The tick counts when ↻ is clicked: to change your mind, *Undo redo* and click ↻ again.
 - **🎬 Combine stored shots:** puts the stored shots together into an MP4 in the output folder **now, without
   generating** (one shot in memory at a time), on the plan's timeline: the soundtrack, the original video where a
   shot is skipped, and also where a shot is not stored yet or out of date, so it previews a run in progress. A link
