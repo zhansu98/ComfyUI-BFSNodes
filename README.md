@@ -273,3 +273,39 @@ paints what to cut out. Each becomes a chip; unselect it to switch it off. Brush
 eraser strokes belong to the image they were painted on and are dropped when the image
 changes. Fixed: clicking inside the node no longer shrinks its canvas while the side
 panel is open.
+
+### BFS Voice Files / BFS Voice Dataset (1.129.0)
+
+Two nodes that turn a folder of recordings of one voice into the training data a voice LoRA needs: short clips,
+each with the text of what is said in it.
+
+- **BFS Voice Files** reads every recording of a folder (wav, mp3, m4a, flac, or the sound of videos) as a list, one
+  item per file, so the node after it runs once per recording. The files are only read.
+- **BFS Voice Dataset** cuts each voice track at pauses into clips of 3 to 12 seconds, evens out their level, writes
+  down what is said in each with Whisper (through the `transformers` already installed; the model is downloaded once
+  into `models/whisper`), and saves `NAME_0001.wav` + `NAME_0001.txt` into one folder it owns. Its outputs are the
+  folder, a report of what it kept and dropped per recording, and a few of the clips joined into one sound to listen
+  to (connect Preview as Text and Preview Audio).
+
+Wiring for a VoxCPM2 voice LoRA (the other nodes are from
+[ComfyUI-MelBandRoFormer](https://github.com/kijai/ComfyUI-MelBandRoFormer) and
+[ComfyUI-VoxCPM](https://github.com/wildminder/ComfyUI-VoxCPM)):
+
+```text
+BFS Voice Files -> Mel-Band RoFormer Sampler (vocals) -> BFS Voice Dataset -> VoxCPM Dataset Maker -> VoxCPM LoRA Trainer
+```
+
+Connect BFS Voice Files' `name` to BFS Voice Dataset's `names`, and `dataset_folder` to the Dataset Maker's
+`audio_directory`. For recordings without music or noise, connect BFS Voice Files straight to BFS Voice Dataset.
+
+- **Set `sample_rate` to 16000 in VoxCPM Train Config when the base model is VoxCPM2.** That node's default is 48000
+  and its help says to use it for VoxCPM2, but 16000 is the rate the model listens at (48000 is what it produces).
+  With 48000 training runs without any error on audio played three times too slow, and the result is useless.
+- The separation removes music and most sound that is not a voice. It does not remove another voice (a second
+  person, a TV, singing in the music), room echo, or steady noise under the voice: delete such clips by ear.
+- After checking or correcting the clips by hand, set `if_dataset_exists` to `keep`. The node never overwrites hand
+  edits without being told to, deletes only clips it wrote itself, and refuses a folder that holds files but no list
+  of its own clips, or clips it did not write.
+
+See [`web/js/docs/BFSVoiceDataset.md`](web/js/docs/BFSVoiceDataset.md) and
+[`web/js/docs/BFSVoiceFiles.md`](web/js/docs/BFSVoiceFiles.md).

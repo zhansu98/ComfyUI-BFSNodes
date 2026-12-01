@@ -5690,7 +5690,6 @@ class ShotLoraStrengthTest(unittest.TestCase):
                      "have a value and the shots that continue from them.",
                      "| LoRA strength (shot) |"):
             self.assertIn(said, docs, said)
-        self.assertIn('version = "1.128.0"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertTrue((ROOT / "tests/test_lora_nodes.mjs").exists())
         import shutil
         import subprocess

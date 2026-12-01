@@ -138,6 +138,12 @@ try:
 except Exception as _e:  # noqa
     print(f"[BFSNodes] Segment Picker node not loaded: {_e!r}")
     SEGPICK_NODE_CLASS_MAPPINGS, SEGPICK_NODE_DISPLAY_NAME_MAPPINGS = {}, {}
+try:
+    from .bfs_voice_dataset import NODE_CLASS_MAPPINGS as VOICE_NODE_CLASS_MAPPINGS
+    from .bfs_voice_dataset import NODE_DISPLAY_NAME_MAPPINGS as VOICE_NODE_DISPLAY_NAME_MAPPINGS
+except Exception as _e:  # noqa
+    print(f"[BFSNodes] Voice dataset nodes not loaded: {_e!r}")
+    VOICE_NODE_CLASS_MAPPINGS, VOICE_NODE_DISPLAY_NAME_MAPPINGS = {}, {}
 
 try:
     from .minimax_h3_clip_video import NODE_CLASS_MAPPINGS as H3CLIP_NODE_CLASS_MAPPINGS
@@ -188,6 +194,7 @@ NODE_CLASS_MAPPINGS = {
     **LSURG_NODE_CLASS_MAPPINGS,
     **VCMP_NODE_CLASS_MAPPINGS,
     **SEGPICK_NODE_CLASS_MAPPINGS,
+    **VOICE_NODE_CLASS_MAPPINGS,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -225,6 +232,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     **LSURG_NODE_DISPLAY_NAME_MAPPINGS,
     **VCMP_NODE_DISPLAY_NAME_MAPPINGS,
     **SEGPICK_NODE_DISPLAY_NAME_MAPPINGS,
+    **VOICE_NODE_DISPLAY_NAME_MAPPINGS,
 }
 
 WEB_DIRECTORY = "./web/js"
