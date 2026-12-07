@@ -301,6 +301,9 @@ Connect BFS Voice Files' `name` to BFS Voice Dataset's `names`, and `dataset_fol
 - **Set `sample_rate` to 16000 in VoxCPM Train Config when the base model is VoxCPM2.** That node's default is 48000
   and its help says to use it for VoxCPM2, but 16000 is the rate the model listens at (48000 is what it produces).
   With 48000 training runs without any error on audio played three times too slow, and the result is useless.
+- Leave `lora_rank` 32 and `lora_alpha` 16 there as well (VoxCPM TTS applies every LoRA with those values), and
+  give the training enough steps: it learns from one clip per step, and the first real run needed about 3000 steps
+  for 5 minutes of speech, not a few hundred.
 - The separation removes music and most sound that is not a voice. It does not remove another voice (a second
   person, a TV, singing in the music), room echo, or steady noise under the voice: delete such clips by ear.
 - After checking or correcting the clips by hand, set `if_dataset_exists` to `keep`. The node never overwrites hand

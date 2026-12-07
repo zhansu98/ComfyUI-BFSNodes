@@ -1553,7 +1553,7 @@ class NodeTest(TempCase):
         self.assertEqual(text.count("**VOICE_NODE_DISPLAY_NAME_MAPPINGS,"), 1)
         before = text[:text.index("from .bfs_voice_dataset import")]
         self.assertTrue(before.rstrip().endswith("try:"))
-        self.assertIn('version = "1.129.0"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('version = "1.129.1"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
 
 class EngineTest(TempCase):
@@ -1852,13 +1852,16 @@ class DocsTest(unittest.TestCase):
         doc = (ROOT / "web" / "js" / "docs" / "BFSVoiceDataset.md").read_text(encoding="utf-8")
         for text in ("16000", "does not remove", "another voice", "replace even if edited", "keep", "bfs_voice_dataset.json",
                      "NAME_0001.wav", "VoxCPM Dataset Maker", ".bfs_voice_old_", "a clip's audio", "on every queue",
-                     "If anything fails they are put back", "also when a list\n  names them", "bypass them"):
+                     "If anything fails they are put back", "also when a list\n  names them", "bypass them",
+                     "`lora_alpha` at 16", "`max_steps` 3000", "needs far more steps than there are clips",
+                     "Raise `max_seconds` (up to 30), or lower `silence_db`", "does not switch off a LoRA"):
             self.assertIn(text, doc, text)
         files_doc = (ROOT / "web" / "js" / "docs" / "BFSVoiceFiles.md").read_text(encoding="utf-8")
         self.assertIn("run again on every queue", files_doc)
         tip = V.BFSVoiceDataset.INPUT_TYPES()["required"]["if_dataset_exists"][1]["tooltip"]
         self.assertIn("edited a text or a clip's audio, deleted a clip", tip)
-        for text in ("16000", "Mel-Band RoFormer", "sample_rate"):
+        self.assertNotIn("10 x", doc)                               # the first advice on steps: far too low
+        for text in ("16000", "Mel-Band RoFormer", "sample_rate", "`lora_alpha` 16", "about 3000 steps"):
             self.assertIn(text, readme, text)
 
 

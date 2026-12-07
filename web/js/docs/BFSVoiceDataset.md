@@ -95,8 +95,17 @@ In **VoxCPM Train Config** set `sample_rate` to **16000** when the base model is
 rate it produces. With 48000 the training runs without any error on audio played three times too slow, and the
 result is a slow, deep, useless voice. (For VoxCPM 1.5 the value is 44100.)
 
-One training step is one clip. A reasonable start is `max_steps` = 10 x the number of clips (at least 200), saving
-every 50 steps; then try the saved files from the earliest up and keep the earliest that sounds like you.
+Leave `lora_rank` at 32 and `lora_alpha` at 16 in Train Config. VoxCPM TTS applies every LoRA as rank 32 with alpha 16,
+whatever it was trained with: trained with alpha 32 it is applied at half strength, without any error.
+
+The trainer learns from one clip per step, so it needs far more steps than there are clips. In the first real run
+(36 clips, about 5 minutes of speech) 300 steps changed nothing one could hear, at 2000 the voice began to come
+through, and 3000 was clearly better. Start with `max_steps` 3000, saving every 300 steps, and compare the saved files
+by ear in VoxCPM TTS. The loss printed in the log is that of a single clip and stays near the same value throughout:
+it does not tell how well the voice was learned.
+
+When comparing in VoxCPM TTS: choosing `lora_name` None does not switch off a LoRA that is already loaded, so restart
+ComfyUI before listening to the model without one. More `steps` on that node gave cleaner speech.
 
 ## When it runs again
 
@@ -112,4 +121,6 @@ every 50 steps; then try the saved files from the earliest up and keep the earli
 
 - One speaker is assumed. See *Check the clips before training*.
 - Recordings below 16 kHz are not used.
-- A phrase longer than `max_seconds` with no pause in it is dropped.
+- A phrase longer than `max_seconds` with no pause in it is dropped ("no pause to cut at" in the report). Fluent
+  speech can lose a third of a recording this way. Raise `max_seconds` (up to 30), or lower `silence_db` so that
+  shallower dips count as pauses, and make the clips again.
