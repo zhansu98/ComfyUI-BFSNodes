@@ -6,6 +6,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -102,8 +103,36 @@ class FakeEar:
         pass
 
 
+class LongEar(FakeEar):
+    """As FakeEar, with a text long enough for a clip of any length (FakeEar's sentence is too short past 22 s)."""
+
+    def __call__(self, wave_, sr):
+        self.heard.append(pcm_sha1(wave_))
+        return " ".join(["word"] * max(8, int(len(wave_) / sr * 2))), None
+
+
+def steady(seconds, freq=200.0, sr=SR, level=0.3):
+    """A plain tone, no tremolo: at 200 Hz every 20 ms frame holds whole periods, so its level is the same everywhere."""
+    t = torch.arange(int(round(seconds * sr)), dtype=torch.float64) / sr
+    return (level * torch.sin(2 * math.pi * freq * t)).float()
+
+
+HINT = ('"no pause to cut at": speech with no pause of 0.12 s in it. To find pauses in it, set silence_db to its quietest moment or '
+        'lower (not under 20). To keep it whole, set keep_unbroken_seconds to a little more than its length (at most 30). Then make '
+        'the clips again.')
+LONG_CLIPS = ("Clips kept whole are long: read each one's .txt against its .wav from the first word to the last. Before a long "
+              "training run a short one (as many steps as there are clips, at least 100): it meets every clip once, so a clip too "
+              "long for the GPU's memory shows there.")
+
+
 def three_tones(sr=SR):
     return cat(silence(0.5, sr), speech(4, 220, sr), silence(1.5, sr), speech(5, 330, sr), silence(1.5, sr), speech(4, 440, sr), silence(0.5, sr))
+
+
+def unbroken_between(sr=SR):
+    """Recording R: a 25 s stretch with no pause between two clips, then a 27 s one."""
+    return cat(silence(0.5, sr), speech(5, sr=sr), silence(0.15, sr), speech(25, 330, sr), silence(0.15, sr), speech(6, 440, sr),
+               silence(1.5, sr), speech(27, 550, sr), silence(0.5, sr))
 
 
 def build(items, out, ear=None, mode="replace", **kw):
@@ -610,6 +639,255 @@ class CutTest(unittest.TestCase):
         self.assertGreater(kept, 60)                                # the run really produced clips to check
         self.assertGreater(formed, kept)
 
+    # ---- speech with no pause kept whole (1.130.0)
+
+    def test_the_cut_of_1_129_2_is_pinned(self):
+        want = {16000: [(6240, 89200), (491600, 592160)], 44100: [(17199, 245857), (1354973, 1632141)]}
+        for sr, bounds in want.items():
+            rec = cut(unbroken_between(sr), sr)
+            self.assertEqual([(c["start"], c["end"]) for c in rec["candidates"]], bounds, sr)
+            self.assertEqual([d["reason"] for d in rec["dropped"]], ["no pause to cut at"] * 2, sr)
+            for d, (a, b) in zip(rec["dropped"], ((5.64, 30.66), (38.29, 65.31))):
+                self.assertAlmostEqual(d["start"], a, places=6, msg=sr)
+                self.assertAlmostEqual(d["end"], b, places=6, msg=sr)
+            self.assertEqual((rec["formed"], rec["discarded"]), (2, 2), sr)
+
+    def assert_same_candidates(self, got, want, tag):
+        self.assertEqual(len(got), len(want), tag)
+        for a, b in zip(got, want):
+            self.assertEqual((a["start"], a["end"], a["rms_db"]), (b["start"], b["end"], b["rms_db"]), tag)
+            self.assertTrue(torch.equal(a["audio"], b["audio"]), tag)
+            self.assertNotIn("unbroken", a, tag)
+
+    def test_with_the_setting_off_the_cut_is_the_same(self):
+        x = unbroken_between()
+        base = cut(x)
+        for value in (0.0, 0):
+            rec = cut(x, keep_unbroken_seconds=value)
+            self.assert_same_candidates(rec["candidates"], base["candidates"], value)
+            self.assertEqual(rec["dropped"], base["dropped"], value)
+            self.assertEqual((rec["formed"], rec["discarded"]), (base["formed"], base["discarded"]), value)
+            for rec_ in (base, rec):
+                self.assertFalse([e for e in rec_["candidates"] + rec_["dropped"] if "unbroken" in e], value)
+
+    def test_unbroken_speech_between_clips_is_kept_whole_and_the_clips_stay_as_they_were(self):
+        for sr in (16000, 44100):
+            x = unbroken_between(sr)
+            off, on = cut(x, sr), cut(x, sr, keep_unbroken_seconds=26.0)
+            self.assertEqual(len(on["candidates"]), 3, sr)
+            self.assert_same_candidates(on["candidates"][:2], off["candidates"], sr)
+            whole = on["candidates"][2]
+            self.assertIs(whole["unbroken"], True)
+            self.assertGreaterEqual(whole["start"], off["candidates"][0]["end"], sr)      # between the two clips, touching at most
+            self.assertLessEqual(whole["end"], off["candidates"][1]["start"], sr)
+            if sr == 16000:
+                self.assertEqual((whole["start"], whole["end"]), (89200, 491600))
+            self.assertEqual(len(whole["audio"]), whole["end"] - whole["start"], sr)
+            self.assertTrue(torch.equal(whole["audio"], x[whole["start"]:whole["end"]]), sr)
+            self.assertEqual([(d["reason"], round(d["end"] - d["start"])) for d in on["dropped"]], [("no pause to cut at", 27)], sr)
+            spans = sorted((c["start"], c["end"]) for c in on["candidates"])
+            for (a0, b0), (a1, b1) in zip(spans, spans[1:]):
+                self.assertLessEqual(b0, a1, sr)                                            # no two share a sample
+        x = cat(silence(0.5), speech(5), silence(0.4), speech(25, 330), silence(0.4), speech(6, 440), silence(0.5))
+        off, on = cut(x), cut(x, keep_unbroken_seconds=26.0)
+        whole = [c for c in on["candidates"] if c.get("unbroken")]
+        self.assertEqual(len(whole), 1)
+        core = off["dropped"][0]
+        self.assertEqual(core["reason"], "no pause to cut at")
+        self.assertEqual(whole[0]["start"], round(core["start"] * SR) - int(0.1 * SR))     # its 0.1 s of room before
+        self.assertTrue(0 < whole[0]["end"] - round(core["end"] * SR) <= int(0.2 * SR))   # and up to 0.2 s after (halfway to the next)
+        self.assertLessEqual(whole[0]["end"], on["candidates"][1]["start"])
+        self.assertAlmostEqual((whole[0]["end"] - whole[0]["start"]) / SR, 25.31, delta=0.012)
+
+    def test_the_longest_unbroken_length_counts_the_samples_of_the_clip(self):
+        for sr in (16000, 44100):
+            limit, got = int(20.0 * sr), {}
+            for seconds in (19.5, 19.8, 19.95, 20.05):
+                got[seconds] = rec = cut(cat(silence(0.5, sr), speech(seconds, sr=sr), silence(0.5, sr)), sr, keep_unbroken_seconds=20.0)
+                for c in rec["candidates"]:
+                    self.assertLessEqual(c["end"] - c["start"], limit, (sr, seconds))
+            short = got[19.5]["candidates"]
+            self.assertEqual(len(short), 1, sr)
+            self.assertAlmostEqual((short[0]["end"] - short[0]["start"]) / sr, 19.5 + 0.32, delta=0.012)
+            self.assertLess(short[0]["end"] - short[0]["start"], limit, sr)
+            for seconds in (19.8, 19.95):
+                c = got[seconds]["candidates"]
+                self.assertEqual(len(c), 1, (sr, seconds))
+                self.assertIs(c[0]["unbroken"], True)
+                self.assertEqual(c[0]["end"] - c[0]["start"], limit, (sr, seconds))
+            self.assertEqual(got[19.8]["candidates"][0]["start"], short[0]["start"], sr)    # the room at the end gave way first
+            self.assertGreater(got[19.95]["candidates"][0]["start"], short[0]["start"], sr)  # then the room at the start
+            self.assertEqual(got[20.05]["candidates"], [], sr)
+            self.assertEqual([d["reason"] for d in got[20.05]["dropped"]], ["no pause to cut at"], sr)
+
+    def test_unbroken_speech_that_runs_to_the_last_sample_is_not_cut_short(self):
+        # the last samples of a file (less than one 10 ms step) are in no frame: they belong to speech that runs to the end
+        for sr in (16000, 44100):
+            hop, limit = round(sr * V.HOP_S), int(20.0 * sr)
+            x = cat(silence(0.5, sr), speech((20 * sr + 37) / sr, sr=sr))                 # A: the ceiling (26 s) leaves room
+            self.assertNotEqual(len(x) % hop, 0, sr)
+            rec = cut(x, sr, keep_unbroken_seconds=26.0)
+            self.assertEqual(len(rec["candidates"]), 1, sr)
+            c = rec["candidates"][0]
+            self.assertEqual((c["end"], c["unbroken"], rec["dropped"]), (len(x), True, []), sr)
+            n = {16000: 319900, 44100: 881600}[sr]                                        # B: the frames fit 20 s, the file does not
+            x = cat(silence(0.5, sr), speech(n / sr, sr=sr))
+            off = cut(x, sr)
+            [d] = off["dropped"]
+            core0, core1 = round(d["start"] * sr), round(d["end"] * sr)
+            self.assertTrue(len(x) % hop and core1 - core0 <= limit < len(x) - core0, (sr, core0, core1, len(x)))
+            rec = cut(x, sr, keep_unbroken_seconds=20.0)
+            self.assertEqual(rec["candidates"], [], sr)
+            self.assertEqual([(e["start"], e["end"], e["reason"]) for e in rec["dropped"]], [(d["start"], d["end"], "no pause to cut at")], sr)
+            self.assertEqual(rec["dropped"], off["dropped"], sr)
+
+    def test_the_ceiling_is_exact_to_the_sample(self):
+        for sr in (16000, 44100):
+            hop, limit = round(sr * V.HOP_S), int(20.0 * sr)
+            fits, over = {16000: (319600, 319760), 44100: (880900, 881300)}[sr]      # speech whose frames span exactly 20 s, one step more
+            for n, kept in ((fits, True), (over, False)):
+                x = cat(silence(0.5, sr), speech(n / sr, sr=sr), silence(0.5, sr))
+                [d] = cut(x, sr)["dropped"]
+                self.assertEqual(round(d["end"] * sr) - round(d["start"] * sr), limit + (0 if kept else hop), (sr, n))
+                rec = cut(x, sr, keep_unbroken_seconds=20.0)
+                self.assertEqual(len(rec["candidates"]), int(kept), (sr, n))
+                if kept:
+                    c = rec["candidates"][0]
+                    self.assertEqual((c["start"], c["end"]), (round(d["start"] * sr), round(d["end"] * sr)), (sr, n))   # no room left
+            lead = round(0.5 * sr)                                              # speech to the end of the file: exact to the sample
+            core0 = round(cut(cat(silence(0.5, sr), speech(20.5, sr=sr)), sr)["dropped"][0]["start"] * sr)
+            for extra, kept in ((0, True), (1, False)):
+                x = cat(silence(0.5, sr), speech((core0 + limit + extra - lead) / sr, sr=sr))
+                self.assertEqual(len(x) - core0, limit + extra, sr)
+                rec = cut(x, sr, keep_unbroken_seconds=20.0)
+                self.assertEqual([(c["start"], c["end"]) for c in rec["candidates"]], [(core0, len(x))] if kept else [], (sr, extra))
+                self.assertEqual(len(rec["dropped"]), 0 if kept else 1, (sr, extra))
+
+    def test_a_stretch_tried_whole_is_dropped_by_the_same_checks_as_a_clip(self):
+        clipped = (speech(20, 330, level=1.0) * 4).clamp(-1, 1)                  # mostly at full scale
+        clicks = cat(*[p for _ in range(100) for p in (speech(0.02, 330), silence(0.11))])     # no gap long enough to cut at
+        for middle, reason in ((clipped, "distorted (clipped)"), (clicks, "mostly silence")):
+            x = cat(silence(0.5), speech(5), silence(1.5), middle, silence(1.5), speech(6, 440), silence(0.5))
+            off, on = cut(x), cut(x, keep_unbroken_seconds=26.0)
+            [before] = off["dropped"]
+            self.assertEqual(before["reason"], "no pause to cut at", reason)
+            self.assert_same_candidates(on["candidates"], off["candidates"], reason)          # no clip kept whole; the others as they were
+            self.assertEqual(len(on["candidates"]), 2, reason)
+            [tried] = on["dropped"]
+            self.assertEqual((tried["reason"], tried["unbroken"], tried["quietest_db"]), (reason, True, before["quietest_db"]), reason)
+            self.assertTrue(tried["start"] < before["start"] and tried["end"] > before["end"], reason)   # the clip's bounds, with room
+            self.assertEqual((on["formed"], on["discarded"]), (off["formed"], off["discarded"]), reason)
+
+    def test_unbroken_speech_over_the_longest_length_stays_dropped_and_the_next_phrase_survives(self):
+        x = cat(speech(25), silence(1.0), speech(5, 330), silence(0.3))
+        rec = cut(x, keep_unbroken_seconds=20.0)
+        spans = self.spans(rec)
+        self.assertEqual(len(spans), 1)
+        self.assertAlmostEqual(spans[0][0], 25.9, delta=0.05)
+        self.assertEqual([d["reason"] for d in rec["dropped"]], ["no pause to cut at"])
+        self.assertAlmostEqual(rec["dropped"][0]["end"] - rec["dropped"][0]["start"], 25.0, delta=0.1)
+        self.assertIsInstance(rec["dropped"][0]["quietest_db"], float)
+        self.assertEqual((rec["formed"], rec["discarded"]), (1, 1))
+        rec = cut(x, keep_unbroken_seconds=26.0)
+        self.assertEqual(len(rec["candidates"]), 2)
+        whole = rec["candidates"][1]
+        self.assertEqual((whole["start"], whole["end"], whole["unbroken"]), (0, 403360, True))
+        self.assertEqual(rec["dropped"], [])
+        self.assertEqual((rec["formed"], rec["discarded"]), (1, 1))
+
+    def test_the_quietest_moment_of_dropped_speech_is_measured(self):
+        dip = steady(0.2, level=0.3 * 10 ** (-28.5 / 20))
+
+        def quietest(*parts):
+            rec = cut(cat(silence(0.5), *parts, silence(0.5)))
+            self.assertEqual([d["reason"] for d in rec["dropped"]], ["no pause to cut at"])
+            return rec["dropped"][0]["quietest_db"]
+
+        self.assertAlmostEqual(quietest(steady(10), dip, steady(10)), 28.5, delta=0.05)
+        alone = quietest(steady(20))
+        self.assertTrue(0.0 <= alone < 0.05, alone)
+        self.assertAlmostEqual(quietest(steady(5), silence(0.08), steady(5), dip, steady(10)), 28.5, delta=0.05)   # shorter than a pause
+        self.assertLess(quietest(steady(10), silence(0.11), steady(10)), 4.0)
+        x = cat(silence(0.5), steady(10), dip, steady(10), silence(0.5))                # the promise: that figure finds the pause
+        rec = cut(x, silence_db=28.0)
+        self.assertEqual((len(rec["candidates"]), rec["dropped"]), (2, []))
+        self.assertEqual([d["reason"] for d in cut(x, silence_db=29.0)["dropped"]], ["no pause to cut at"])
+
+    def test_random_recordings_with_unbroken_speech_kept_keep_every_rule(self):
+        import random
+        rng = random.Random(20261207)
+        kept_whole, unaccounted = 0, []
+        for it in range(120):
+            sr = rng.choice([16000, 16000, 22050, 44100])
+            parts, truth, t = [], [], 0                 # truth: the sample ranges that hold sound
+            hum = rng.choice([0.0, 0.0, 0.0, 1e-4, 3e-4])
+            n = rng.randint(1, 6)
+            if rng.random() < 0.5:
+                parts.append(silence(rng.choice([0.05, 0.2, 0.5, 2.0]), sr))
+                t += len(parts[-1])
+            for k in range(n):
+                d = rng.choice([0.4, 1.0, 3.0, 5.0, 8.0, 11.5, 13.0, 16.0, 20.0, 24.0, 27.0, 29.5, 31.0, rng.uniform(0.2, 31.0)])
+                s = speech(d, rng.choice([180, 220, 330, 440]), sr, rng.choice([0.3, 0.3, 0.1, 0.03, 0.6]))
+                parts.append(s)
+                truth.append((t, t + len(s)))
+                t += len(s)
+                g = rng.choice([0.05, 0.11, 0.12, 0.13, 0.2, 0.29, 0.3, 0.31, 0.45, 0.6, 1.0, 1.01, 1.5, rng.uniform(0.02, 2.5)])
+                if k < n - 1 or rng.random() < 0.6:
+                    parts.append(silence(g, sr))
+                    t += len(parts[-1])
+            x = cat(*parts)
+            if hum:
+                x = x + hum * torch.sin(2 * math.pi * 100 * torch.arange(len(x)) / sr).float()
+            lo = rng.choice([1.0, 2.0, 3.0, 3.0, 5.0])
+            hi = max(rng.choice([lo + 2, 8.0, 12.0, 12.0, 15.0, 20.0]), lo + 2, 4.0)
+            keep = rng.choice([hi + 0.5, 30.0, round(rng.uniform(hi + 0.5, 30.0) * 2) / 2])
+            wave_ = torch.stack([x, x]) if rng.random() < 0.3 else x[None]
+            settings = dict(min_seconds=lo, max_seconds=hi, silence_db=35.0)
+            off = V.cut_recording(wave_, sr, **settings)
+            on = V.cut_recording(wave_, sr, keep_unbroken_seconds=keep, **settings)
+            tag = f"recording {it}: {sr} Hz, clips of {lo} to {hi} s, kept whole up to {keep} s"
+            limit = int(keep * sr)
+            self.assertEqual(on["formed"] + on["discarded"], len(on["candidates"]) + len(on["dropped"]), tag)
+            self.assertEqual((on["formed"], on["discarded"]), (off["formed"], off["discarded"]), tag)
+            self.assert_same_candidates(on["candidates"][:len(off["candidates"])], off["candidates"], tag)
+            spans = sorted((c["start"], c["end"]) for c in on["candidates"])
+            for (a0, b0), (a1, b1) in zip(spans, spans[1:]):
+                self.assertLessEqual(b0, a1, tag + ": two clips share samples")
+            loud = x.abs().numpy() > max(hum * 3, 1e-3)             # measured apart from the node: where there is sound
+            w = int(0.008 * sr)
+            for c in on["candidates"][len(off["candidates"]):]:
+                a, b = c["start"], c["end"]
+                at = f"{tag}, kept whole {a / sr:.3f}-{b / sr:.3f} s"
+                kept_whole += 1
+                self.assertIs(c.get("unbroken"), True, at)
+                self.assertTrue(0 <= a < b <= len(x), at)
+                self.assertLessEqual(b - a, limit, at)
+                self.assertGreaterEqual((b - a) / sr, lo, at)
+                self.assertEqual(len(c["audio"]), b - a, at)
+                self.assertTrue(0.0 <= c["quietest_db"] < 35.0, at)
+                if a > 0:
+                    self.assertLessEqual(loud[max(0, a - w):a + w].mean(), 0.2, at + ": starts inside sound")
+                if b < len(x):
+                    self.assertLessEqual(loud[max(0, b - w):b + w].mean(), 0.2, at + ": ends inside sound")
+                for ts, te in truth:                                # a sound is in a clip whole or not at all
+                    self.assertFalse(ts < b and te > a and not (ts >= a and te <= b), at + f": cuts the sound {ts / sr:.3f}-{te / sr:.3f}")
+            for d in on["dropped"]:
+                if "quietest_db" in d:
+                    self.assertTrue(0.0 <= d["quietest_db"] < 35.0, tag)
+                elif d["reason"] == "no pause to cut at" or d.get("unbroken"):
+                    unaccounted.append(f"{tag}: {d} has no quietest_db")
+            for d in off["dropped"]:                                # every stretch dropped without the setting is accounted for
+                if d["reason"] != "no pause to cut at":
+                    continue
+                core0, core1 = round(d["start"] * sr), round(d["end"] * sr)
+                still = any(e["reason"] == "no pause to cut at" and (e["start"], e["end"]) == (d["start"], d["end"]) for e in on["dropped"])
+                whole = any(c.get("unbroken") and c["start"] <= core0 and c["end"] >= core1 for c in on["candidates"])
+                tried = any(e.get("unbroken") and round(e["start"] * sr) <= core0 and round(e["end"] * sr) >= core1 for e in on["dropped"])
+                if not ((still and core1 - core0 > limit) or whole or tried):
+                    unaccounted.append(f"{tag}: {d}")
+        self.assertGreater(kept_whole, 50)                          # the run really kept speech whole
+        self.assertEqual(unaccounted, [])
+
 
 class DatasetTest(TempCase):
     def test_writes_wav_and_txt_pairs_named_after_the_recording(self):
@@ -720,7 +998,7 @@ class DatasetTest(TempCase):
         self.assertIn("Dropped (first 4 of 4):", res["report"])
         listed = res["report"].split("Dropped (first 4 of 4):\n")[1].split("\n\n")[0].splitlines()
         self.assertEqual([" ".join(line.split()) for line in listed],             # in the order of each recording
-                         ["a.wav 00:05.4-00:06.7 too short (1.3 s)", "a.wav 00:08.0-00:33.0 no pause to cut at (25.0 s)",
+                         ["a.wav 00:05.4-00:06.7 too short (1.3 s)", "a.wav 00:08.0-00:33.0 no pause to cut at (25.0 s), quietest moment 1 dB below the voice",
                           "a.wav 00:34.1-00:39.4 no words heard (5.3 s)", "b.wav 00:06.9-00:09.2 too short (2.3 s)"])
 
     def test_report_warns_when_background_is_left_under_the_voice(self):
@@ -810,6 +1088,139 @@ class DatasetTest(TempCase):
         self.assertEqual(len(self.interrupt_checks), 2 + 2 + 6)                        # per file read, per recording cut, per clip
         self.assertEqual(before, {n: (sha1_of(d / n), os.stat(d / n).st_mtime_ns) for n in os.listdir(d)})
         self.assertEqual(sorted(os.listdir(d)), ["a.wav", "b.wav"])
+
+    # ---- speech with no pause kept whole (1.130.0)
+
+    def clip_files(self, folder):
+        return sorted(n for n in os.listdir(folder) if n.endswith((".wav", ".txt")))
+
+    def manifest(self, folder):
+        return json.loads((Path(folder) / "bfs_voice_dataset.json").read_text(encoding="utf-8"))
+
+    def test_with_the_setting_off_the_files_are_the_same(self):
+        items = [("a.wav", unbroken_between()[None], SR)]
+        one, two = self.tmp / "output" / "one", self.tmp / "output" / "two"
+        first = build(items, one)
+        second = build(items, two, keep_unbroken_seconds=0.0)
+        self.assertEqual(self.clip_files(one), ["a_0001.txt", "a_0001.wav", "a_0002.txt", "a_0002.wav"])
+        self.assertEqual(self.clip_files(one), self.clip_files(two))
+        for n in self.clip_files(one):
+            self.assertEqual((one / n).read_bytes(), (two / n).read_bytes(), n)
+        self.assertEqual(self.manifest(one)["clips"], self.manifest(two)["clips"])
+        self.assertEqual(first["report"].splitlines()[2:], second["report"].splitlines()[2:])     # all but the time and the folder
+        self.assertNotIn("kept whole", first["report"].lower())
+
+    def test_clips_kept_whole_are_named_after_the_others_and_heard_as_written(self):
+        items = [("a.wav", unbroken_between()[None], SR)]
+        off, on = self.tmp / "output" / "off", self.tmp / "output" / "on"
+        build(items, off, LongEar())
+        ear = LongEar()
+        build(items, on, ear, keep_unbroken_seconds=26.0)
+        self.assertEqual(self.clip_files(on), sorted(self.clip_files(off) + ["a_0003.txt", "a_0003.wav"]))
+        for n in self.clip_files(off):                                      # the other clips: the same names, the same bytes
+            self.assertEqual((on / n).read_bytes(), (off / n).read_bytes(), n)
+        data, _, _, _ = read_wav(on / "a_0003.wav")
+        self.assertEqual(len(ear.heard), 3)
+        self.assertEqual(ear.heard[2], hashlib.sha1(data.astype("<i2").tobytes()).hexdigest())
+        man, before = self.manifest(on), self.manifest(off)
+        by = {c["wav"]: c for c in man["clips"]}
+        self.assertIs(by["a_0003.wav"]["unbroken"], True)
+        self.assertLessEqual(by["a_0003.wav"]["seconds"], 26.0)
+        self.assertEqual([c for c in man["clips"] if c["wav"] != "a_0003.wav"], before["clips"])
+        for c in before["clips"]:
+            self.assertNotIn("unbroken", c)
+        self.assertEqual((man["format"], man["settings"]["keep_unbroken_seconds"]), (1, 26.0))
+        r = man["recordings"][0]
+        self.assertEqual((r["unbroken"], r["kept"], r["dropped"]), (1, 3, 1))
+        self.assertEqual(r["kept"] + r["dropped"], r["formed"] + r["discarded"])
+
+    def test_a_clip_kept_whole_passes_the_same_text_checks(self):
+        items = [("a.wav", unbroken_between()[None], SR)]
+        for answers, reason in (([], "text does not fit the clip length"),           # FakeEar's sentence is too short for 25 s
+                                ([None, None, ("", None)], "no words heard"),
+                                ([None, None, (" ".join(["word"] * 50), -2.0)], "unsure what is said")):
+            out = self.tmp / "output" / reason.replace(" ", "_")
+            ear = FakeEar(answers)
+            res = build(items, out, ear, keep_unbroken_seconds=26.0)
+            self.assertFalse((out / "a_0003.wav").exists(), reason)
+            self.assertEqual([c["wav"] for c in res["clips"]], ["a_0001.wav", "a_0002.wav"], reason)
+            tried = [d for d in self.manifest(out)["dropped"] if abs(d["start"] - 89200 / SR) < 1e-6 and abs(d["end"] - 491600 / SR) < 1e-6]
+            self.assertEqual(len(tried), 1, reason)
+            self.assertEqual((tried[0]["reason"], tried[0].get("unbroken")), (reason, True), reason)
+            self.assertEqual(len(ear.heard), 3, reason)
+
+    def test_the_report_marks_clips_kept_whole_and_those_tried(self):
+        items = [("a.wav", unbroken_between()[None], SR)]
+        report = build(items, self.tmp / "output" / "whole", LongEar(), keep_unbroken_seconds=26.0)["report"]
+        self.assertIn("in 3 clips (1 kept whole)", report)
+        self.assertIn("\n\nKept whole, no pause to cut at (first 1 of 1):\n", report)
+        self.assertRegex(report, r"\n  a\.wav\s+a_0003\.wav\s+00:05\.6-00:30\.7\s+\(25\.1 s\)\n")
+        self.assertLess(report.index("Kept whole, no pause"), report.index("Dropped ("))
+        self.assertIn(LONG_CLIPS, report)
+        tried = build(items, self.tmp / "output" / "tried", FakeEar(), keep_unbroken_seconds=26.0)["report"]
+        self.assertRegex(tried, r"(?m)^  a\.wav\s+00:05\.6-00:30\.7  text does not fit the clip length \(25\.\d s\), "
+                                r"tried whole: no pause to cut at, quietest moment 1 dB below the voice$")
+        self.assertNotIn("Kept whole", tried)
+        self.assertNotIn(LONG_CLIPS, tried)
+        plain = build(items, self.tmp / "output" / "off", FakeEar())["report"]
+        tones = build([("t.wav", three_tones()[None], SR)], self.tmp / "output" / "tones")["report"]
+        for other in (plain, tones):                                        # the control: without the setting none of it
+            for text in ("kept whole", "tried whole", LONG_CLIPS.lower()):
+                self.assertNotIn(text, other.lower())
+
+    def test_the_report_says_how_quiet_the_quietest_moment_is(self):
+        dip = steady(0.2, level=0.3 * 10 ** (-28.7 / 20))
+        x = cat(silence(0.5), steady(10), dip, steady(10), silence(1.5), speech(5, 330), silence(0.5))
+        out = self.tmp / "output" / "dip"
+        res = build([("dip.wav", x[None], SR)], out)
+        self.assertRegex(res["report"], r"(?m)no pause to cut at \(20\.2 s\), quietest moment 28 dB below the voice$")   # 28.7: 28, not 29
+        self.assertIn("\n\n" + HINT, res["report"])
+        [stretch] = [d for d in self.manifest(out)["dropped"] if d["reason"] == "no pause to cut at"]
+        self.assertAlmostEqual(stretch["quietest_db"], 28.7, delta=0.05)
+        tones = build([("t.wav", three_tones()[None], SR)], self.tmp / "output" / "tones")["report"]
+        self.assertNotIn("quietest moment", tones)
+        self.assertNotIn(HINT, tones)
+        short = build([("s.wav", cat(speech(4), silence(1.5), speech(1, 330), silence(1.5))[None], SR)], self.tmp / "output" / "short")["report"]
+        self.assertIn("dropped 1: too short 1", short)                     # dropped, but not for want of a pause: no hint
+        self.assertNotIn("quietest moment", short)
+        self.assertNotIn(HINT, short)
+
+    def test_a_clip_kept_whole_is_levelled_like_the_others(self):
+        x = unbroken_between()
+        [whole] = [c for c in cut(x, keep_unbroken_seconds=26.0)["candidates"] if c.get("unbroken")]
+        start = int(round((0.5 + 5 + 0.15) * SR))                            # the 25 s of speech, measured apart from the node
+        self.assertAlmostEqual(whole["rms_db"], 10 * math.log10(float((x[start:start + 25 * SR].double() ** 2).mean())), delta=0.05)
+        out = self.tmp / "output" / "level"
+        build([("a.wav", x[None], SR)], out, LongEar(), keep_unbroken_seconds=26.0)
+        for name in ("a_0001.wav", "a_0002.wav", "a_0003.wav"):
+            pcm = torch.from_numpy(read_wav(out / name)[0].astype(np.float64)) / 32767
+            body = pcm[int(0.5 * SR):-int(0.5 * SR)]
+            self.assertAlmostEqual(10 * math.log10(float((body ** 2).mean())), -20.0, delta=1.0, msg=name)
+
+    def test_several_recordings_count_and_name_their_own_clips_kept_whole(self):
+        two = cat(silence(0.5), speech(5), silence(0.15), speech(20, 330), silence(0.15), speech(5, 440), silence(0.15),
+                  speech(22, 550), silence(0.15), speech(6), silence(0.5))       # two stretches without a pause
+        for items, counts, names in (
+                ([("one.wav", three_tones()[None], SR), ("two.wav", unbroken_between()[None], SR)], [0, 1], [("two.wav", "two_0003.wav")]),
+                ([("one.wav", unbroken_between()[None], SR), ("two.wav", two[None], SR)], [1, 2],
+                 [("one.wav", "one_0003.wav"), ("two.wav", "two_0004.wav"), ("two.wav", "two_0005.wav")])):
+            out = self.tmp / "output" / "_".join(map(str, counts))
+            res = build(items, out, LongEar(), keep_unbroken_seconds=26.0)
+            man = json.loads((out / "bfs_voice_dataset.json").read_text(encoding="utf-8"))
+            self.assertEqual([r["unbroken"] for r in man["recordings"]], counts)
+            self.assertEqual([(c["source"], c["wav"]) for c in man["clips"] if c.get("unbroken")], names)
+            for (name, wav) in names:
+                self.assertRegex(res["report"], rf"\n  {re.escape(name)}\s+{re.escape(wav)}\s+\d\d:\d\d\.\d-")
+            for name, u in zip(("one.wav", "two.wav"), counts):
+                [line] = [l for l in res["report"].splitlines() if l.startswith(f"  {name}  in ")]
+                self.assertEqual(f"clips ({u} kept whole)" in line, u > 0, line)
+                self.assertNotIn("kept whole)", line.replace(f"({u} kept whole)", ""), line)
+            self.assertIn(f"Kept whole, no pause to cut at (first {sum(counts)} of {sum(counts)}):", res["report"])
+        with patch.object(V, "DROPPED_SHOWN", 2):                                # the list of clips kept whole is cut off like the dropped one
+            report = build(items, self.tmp / "output" / "capped", LongEar(), keep_unbroken_seconds=26.0)["report"]
+        self.assertIn("Kept whole, no pause to cut at (first 2 of 3):\n", report)
+        listed = report.split("Kept whole, no pause to cut at (first 2 of 3):\n")[1].split("\n\n")[0].splitlines()
+        self.assertEqual(len(listed), 2)
 
 
 class FolderTest(TempCase):
@@ -1410,6 +1821,31 @@ class FolderTest(TempCase):
         with self.assertRaises(ValueError):                                 # also with keep: the settings are wrong all the same
             build([], out, mode="keep", max_seconds=35.0)
 
+    def test_keep_unbroken_seconds_is_checked_at_run_time(self):
+        out = self.tmp / "output" / "unbroken"
+        ear = FakeEar()
+        cross = "BFS Voice Dataset: keep_unbroken_seconds ({}) must be 0 (off) or more than max_seconds ({})."
+        outside = "BFS Voice Dataset: keep_unbroken_seconds is {}; it must be between 0 and 30."
+        for value, said in ((10.0, cross.format(10, 12)), (12.0, cross.format(12, 12)), (30.5, outside.format("30.5")),
+                            (-1.0, outside.format("-1.0")), (float("nan"), outside.format("nan")), (True, outside.format("True")),
+                            ("20", outside.format("'20'"))):
+            for mode in ("replace", "keep"):
+                with self.assertRaises(ValueError) as cm:
+                    build(self.items() if mode == "replace" else [], out, ear, mode=mode, keep_unbroken_seconds=value)
+                self.assertEqual(str(cm.exception), said, (value, mode))
+        self.assertFalse(out.exists())
+        self.assertEqual(ear.heard, [])
+        with patch.object(V, "_make_transcriber", lambda model, language: ear):    # a linked value: checked before any work
+            with self.assertRaises(ValueError) as cm:
+                V.BFSVoiceDataset().build([str(out)], ["replace"], ["en"], ["m"], [3.0], [12.0], [35.0],
+                                          audio=[{"waveform": three_tones()[None, None], "sample_rate": SR}], keep_unbroken_seconds=[10.0])
+        self.assertEqual(str(cm.exception), cross.format(10, 12))
+        self.assertFalse(out.exists())
+        self.assertEqual(ear.heard, [])
+        for value in (0, 0.0, 12.5, 30.0):
+            self.assertEqual(V.settings_problem("replace", 3.0, 12.0, 35.0, value), "", value)
+        self.assertEqual(V.settings_problem("replace", 3.0, 30.0, 35.0, 30.0), cross.format(30, 30))
+
 
 class NodeTest(TempCase):
     def test_inputs_are_named_and_ordered_as_documented(self):
@@ -1417,7 +1853,7 @@ class NodeTest(TempCase):
         self.assertEqual(list(files["required"]), ["folder", "max_total_minutes"])
         self.assertEqual(list(ds["required"]), ["output_folder", "if_dataset_exists", "language", "whisper_model", "min_seconds",
                                                 "max_seconds", "silence_db"])
-        self.assertEqual(list(ds["optional"]), ["audio", "names"])
+        self.assertEqual(list(ds["optional"]), ["audio", "names", "keep_unbroken_seconds"])
         self.assertEqual(ds["required"]["if_dataset_exists"][0], ["replace", "keep", "replace even if edited"])
         self.assertTrue(ds["optional"]["names"][1]["forceInput"])
         self.assertEqual([ds["required"][k][1]["default"] for k in ds["required"]],
@@ -1433,7 +1869,7 @@ class NodeTest(TempCase):
             self.assertIsNone(inspect.getfullargspec(cls.VALIDATE_INPUTS).varkw, cls.__name__)
         self.assertEqual(inspect.getfullargspec(V.BFSVoiceFiles.VALIDATE_INPUTS).args, ["cls", "folder"])
         self.assertEqual(inspect.getfullargspec(V.BFSVoiceDataset.VALIDATE_INPUTS).args,
-                         ["cls", "output_folder", "if_dataset_exists", "min_seconds", "max_seconds"])
+                         ["cls", "output_folder", "if_dataset_exists", "min_seconds", "max_seconds", "keep_unbroken_seconds"])
         self.assertEqual(V.NODE_DISPLAY_NAME_MAPPINGS, {"BFSVoiceFiles": "BFS Voice Files", "BFSVoiceDataset": "BFS Voice Dataset"})
         for cls in (V.BFSVoiceFiles, V.BFSVoiceDataset):
             for group in cls.INPUT_TYPES().values():
@@ -1505,12 +1941,15 @@ class NodeTest(TempCase):
         self.assertIn("at least 2 more", hook(**dict(ok, min_seconds=[3.0], max_seconds=[4.5])))
         import inspect
         spec = inspect.getfullargspec(hook)
-        self.assertEqual((spec.args, spec.varkw), (["cls", "output_folder", "if_dataset_exists", "min_seconds", "max_seconds"], None))
-        need = V.BFSVoiceDataset.INPUT_TYPES()["required"]
-        self.assertEqual(V.LIMITS, {"min_seconds": (1.0, 15.0), "max_seconds": (4.0, 30.0), "silence_db": (20.0, 60.0)})
+        self.assertEqual((spec.args, spec.varkw), (["cls", "output_folder", "if_dataset_exists", "min_seconds", "max_seconds",
+                                                    "keep_unbroken_seconds"], None))
+        types = V.BFSVoiceDataset.INPUT_TYPES()
+        need = dict(types["required"], **types["optional"])
+        self.assertEqual(V.LIMITS, {"min_seconds": (1.0, 15.0), "max_seconds": (4.0, 30.0), "silence_db": (20.0, 60.0),
+                                    "keep_unbroken_seconds": (0.0, 30.0)})
         for name, (lo, hi) in V.LIMITS.items():
             self.assertEqual((need[name][1]["min"], need[name][1]["max"]), (lo, hi), name)
-        self.assertEqual([(need[k][1]["default"], need[k][1]["step"]) for k in V.LIMITS], [(3.0, 0.5), (12.0, 0.5), (35.0, 1.0)])
+        self.assertEqual([(need[k][1]["default"], need[k][1]["step"]) for k in V.LIMITS], [(3.0, 0.5), (12.0, 0.5), (35.0, 1.0), (0.0, 0.5)])
         self.assertEqual(V.settings_problem(), "")
         self.assertEqual(V.settings_problem("keep", None, 12.0, None), "")
 
@@ -1553,7 +1992,49 @@ class NodeTest(TempCase):
         self.assertEqual(text.count("**VOICE_NODE_DISPLAY_NAME_MAPPINGS,"), 1)
         before = text[:text.index("from .bfs_voice_dataset import")]
         self.assertTrue(before.rstrip().endswith("try:"))
-        self.assertIn('version = "1.129.2"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('version = "1.130.0"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+    def test_keep_unbroken_seconds_is_the_last_widget_and_off_by_default(self):
+        ds = V.BFSVoiceDataset.INPUT_TYPES()
+        self.assertEqual(list(ds["optional"]), ["audio", "names", "keep_unbroken_seconds"])
+        kind, spec = ds["optional"]["keep_unbroken_seconds"]
+        self.assertEqual((kind, spec["default"], spec["min"], spec["max"], spec["step"]), ("FLOAT", 0.0, 0.0, 30.0, 0.5))
+        for text in ("0: off", "no pause to cut at", "GPU memory"):
+            self.assertIn(text, spec["tooltip"])
+        widgets = [name for group in ("required", "optional") for name, (kind, opts) in ds[group].items()     # as the frontend counts them
+                   if (isinstance(kind, list) or kind in ("STRING", "FLOAT", "INT", "BOOLEAN")) and not opts.get("forceInput")]
+        self.assertEqual(widgets, ["output_folder", "if_dataset_exists", "language", "whisper_model", "min_seconds", "max_seconds",
+                                   "silence_db", "keep_unbroken_seconds"])
+        node = V.BFSVoiceDataset()
+        audio = [{"waveform": unbroken_between()[None, None], "sample_rate": SR}]
+        with patch.object(V, "_make_transcriber", lambda model, language: LongEar()):
+            off = node.build(["off"], ["replace"], ["en"], ["m"], [3.0], [12.0], [35.0], audio=audio, names=["a.wav"])
+            on = node.build(["on"], ["replace"], ["en"], ["m"], [3.0], [12.0], [35.0], audio=audio, names=["a.wav"],
+                            keep_unbroken_seconds=[26.0])
+        wavs = lambda res: sorted(n for n in os.listdir(res["result"][0]) if n.endswith(".wav"))
+        self.assertEqual((off["result"][3], wavs(off)), (2, ["a_0001.wav", "a_0002.wav"]))
+        self.assertEqual((on["result"][3], wavs(on)), (3, ["a_0001.wav", "a_0002.wav", "a_0003.wav"]))
+        man = json.loads(Path(on["result"][0], "bfs_voice_dataset.json").read_text(encoding="utf-8"))
+        self.assertEqual([c.get("unbroken") for c in man["clips"]], [None, None, True])
+        self.assertEqual(V.BFSVoiceDataset.IS_CHANGED(output_folder=["ds"], if_dataset_exists=["replace"], keep_unbroken_seconds=[26.0]), "")
+
+    def test_the_hook_checks_keep_unbroken_seconds_and_lets_a_linked_one_through(self):
+        hook = V.BFSVoiceDataset.VALIDATE_INPUTS
+        for folder in (["x"], (None,)):
+            ok = dict(output_folder=folder, if_dataset_exists=["replace"], max_seconds=[12.0])
+            for value in (10.0, 12.0):                                      # at max_seconds too: on, and yet it could keep nothing
+                self.assertEqual(hook(**ok, keep_unbroken_seconds=[value]),
+                                 f"BFS Voice Dataset: keep_unbroken_seconds ({value:g}) must be 0 (off) or more than max_seconds (12).")
+            for value in (30.5, -0.5, float("nan"), True, "20"):
+                self.assertEqual(hook(**ok, keep_unbroken_seconds=[value]),
+                                 f"BFS Voice Dataset: keep_unbroken_seconds is {value!r}; it must be between 0 and 30.", value)
+            for value in ((None,), [0.0], [12.5], [30.0]):
+                self.assertIs(hook(**ok, keep_unbroken_seconds=value), True, value)
+            self.assertIs(hook(**dict(ok, max_seconds=(None,)), keep_unbroken_seconds=[2.0]), True)     # checked when it runs
+        import inspect
+        spec = inspect.getfullargspec(hook)
+        self.assertIsNone(spec.varkw)
+        self.assertEqual(spec.args[-1], "keep_unbroken_seconds")            # ComfyUI passes only the names in args
 
 
 class EngineTest(TempCase):
@@ -1864,6 +2345,15 @@ class DocsTest(unittest.TestCase):
         self.assertNotIn("10 x", doc)                               # the first advice on steps: far too low
         self.assertNotIn("stays near the same value", doc)          # one run's observation, not a property of the trainer
         for text in ("16000", "Mel-Band RoFormer", "sample_rate", "`lora_alpha` 16", "about 3000 steps"):
+            self.assertIn(text, readme, text)
+
+    def test_docs_say_how_unbroken_speech_is_kept(self):
+        doc = (ROOT / "web" / "js" / "docs" / "BFSVoiceDataset.md").read_text(encoding="utf-8")
+        for text in ("keep_unbroken_seconds", "## Speech with no pause", "quietest moment", '"Kept whole"', '"tried whole"',
+                     "fewer passes over each clip", "as many steps as there are clips (at least 100)", "another `output_folder`"):
+            self.assertIn(text, doc, text)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        for text in ("(1.130.0)", "keep_unbroken_seconds", "fewer passes over each"):
             self.assertIn(text, readme, text)
 
 

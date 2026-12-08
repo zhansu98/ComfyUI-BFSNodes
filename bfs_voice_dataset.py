@@ -59,7 +59,7 @@ MANIFEST = "bfs_voice_dataset.json"
 REPORT = "bfs_voice_report.log"
 BUILDING = ".bfs_voice_building_"      # the new clips while a run works
 HOLDING = ".bfs_voice_old_"            # the old clips while the new ones move in
-LIMITS = {"min_seconds": (1.0, 15.0), "max_seconds": (4.0, 30.0), "silence_db": (20.0, 60.0)}
+LIMITS = {"min_seconds": (1.0, 15.0), "max_seconds": (4.0, 30.0), "silence_db": (20.0, 60.0), "keep_unbroken_seconds": (0.0, 30.0)}
 MADE_BY = "BFS Voice Dataset"
 MODE_REPLACE, MODE_KEEP, MODE_FORCE = "replace", "keep", "replace even if edited"
 MODES = (MODE_REPLACE, MODE_KEEP, MODE_FORCE)
@@ -356,10 +356,28 @@ def group_units(timeline: list[tuple[int, int, bool]], max_core: int, min_second
     return clips
 
 
-def cut_recording(wave: torch.Tensor, rate: int, *, min_seconds: float, max_seconds: float, silence_db: float) -> dict:
+def quietest_moment(db: np.ndarray, ref: float) -> float:
+    """How far below the voice level `ref` the quietest moment of a stretch is, in dB: of every run of as many
+    frames as a pause needs (SHORT_PAUSE_S), the one whose loudest frame is the quietest. A stretch shorter than
+    that is one run. A silence_db of this figure or lower makes that moment a pause."""
+    n = round(SHORT_PAUSE_S / HOP_S)
+    if len(db) < n + 1:
+        peak = float(db.max())
+    else:
+        peak = float(np.lib.stride_tricks.sliding_window_view(db, n).max(axis=1).min())
+    return max(0.0, ref - peak)
+
+
+def cut_recording(wave: torch.Tensor, rate: int, *, min_seconds: float, max_seconds: float, silence_db: float,
+                  keep_unbroken_seconds: float = 0.0) -> dict:
     """One recording [channels, samples] -> the clips it may give. Returns {"seconds", "speech", "pause_db", "note",
     "candidates": [{"start", "end" (samples), "audio" (mono float, as recorded), "rms_db"}],
-    "dropped": [{"start", "end" (seconds), "reason"}], "formed": clips formed, "discarded": stretches without a pause}."""
+    "dropped": [{"start", "end" (seconds), "reason"}], "formed": clips formed, "discarded": stretches without a pause}.
+
+    Speech without a pause to cut at ("discarded") is kept whole as one clip when it is no longer than
+    keep_unbroken_seconds (0: off). Such clips come after the others in "candidates" and carry "unbroken": True and
+    "quietest_db"; a stretch dropped as "no pause to cut at" carries "quietest_db" (see quietest_moment), and one that
+    was tried whole and dropped by a check carries both."""
     x = wave.float().mean(0) if wave.dim() > 1 else wave.float()
     total = x.numel()
     out = {"seconds": total / rate if rate else 0.0, "speech": 0.0, "pause_db": None, "note": "", "candidates": [],
@@ -401,11 +419,40 @@ def cut_recording(wave: torch.Tensor, rate: int, *, min_seconds: float, max_seco
     timeline.sort()
     first = lambda f: f * hop                                   # first sample of a frame
     last = lambda f: min(total, (f - 1) * hop + frame)          # end of the last frame of a range (exclusive)
+    bounds = [(first(s), last(e)) for s, e, _ in timeline]      # every sound, kept or not: clips stop short of them
+    limit = int(keep_unbroken_seconds * rate)                   # the longest clip kept whole, in samples (0: off)
+    whole = []                                                  # clips kept whole: after the others, so no name moves
     for s, e, discarded in timeline:
         if discarded:
             out["discarded"] += 1
-            out["dropped"].append({"start": first(s) / rate, "end": last(e) / rate, "reason": "no pause to cut at"})
-    bounds = [(first(s), last(e)) for s, e, _ in timeline]      # every sound, kept or not: clips stop short of them
+            core0, core1 = first(s), last(e)
+            quiet = quietest_moment(db[s:e], ref)
+            reach = total if e == len(db) else core1            # the last samples of a file (under one step) are in no frame
+            if limit <= 0 or reach - core0 > limit:
+                out["dropped"].append({"start": core0 / rate, "end": core1 / rate, "reason": "no pause to cut at", "quietest_db": quiet})
+                continue
+            core1 = reach                                       # a clip kept whole ends at the end of the file then
+            # the bounds of an ordinary clip: it may touch a neighbour's clip, never share a sample with it
+            before = max([b for a, b in bounds if b <= core0], default=None)
+            after = min([a for a, b in bounds if a >= core1], default=None)
+            start = max(core0 - int(PAD_HEAD_S * rate), 0 if before is None else (before + core0 + 1) // 2, 0)
+            end = min(core1 + int(PAD_TAIL_S * rate), total if after is None else (core1 + after) // 2, total)
+            over = (end - start) - limit                        # too long with its room: the room at the end goes first
+            if over > 0:
+                tail = min(over, end - core1)
+                end -= tail
+                start += over - tail
+            f_lo, f_hi = start // hop, min(len(raw), -(-end // hop))
+            on = np.flatnonzero(raw[f_lo:f_hi]) + f_lo
+            clip = x[start:end]
+            mark = {"unbroken": True, "quietest_db": quiet}
+            if loud_share(clip) > CLIP_FRACTION:
+                out["dropped"].append({"start": start / rate, "end": end / rate, "reason": "distorted (clipped)", **mark})
+            elif len(on) / max(1, f_hi - f_lo) < MIN_SPEECH_RATIO:
+                out["dropped"].append({"start": start / rate, "end": end / rate, "reason": "mostly silence", **mark})
+            else:
+                whole.append({"start": start, "end": end, "audio": clip,
+                              "rms_db": 10.0 * math.log10(float(power[on].mean()) + 1e-10), **mark})
     edge = int(MAX_EDGE_SILENCE_S * rate)
     for units in group_units(timeline, max_core, min_seconds):
         out["formed"] += 1
@@ -438,6 +485,7 @@ def cut_recording(wave: torch.Tensor, rate: int, *, min_seconds: float, max_seco
         else:
             out["candidates"].append({"start": start, "end": end, "audio": clip,
                                       "rms_db": 10.0 * math.log10(float(power[on].mean()) + 1e-10)})
+    out["candidates"] += whole
     return out
 
 
@@ -645,17 +693,22 @@ def folder_refusal(st: dict, mode: str) -> str:
     return ""
 
 
-def settings_problem(mode=None, min_seconds=None, max_seconds=None, silence_db=None) -> str:
+def settings_problem(mode=None, min_seconds=None, max_seconds=None, silence_db=None, keep_unbroken_seconds=None) -> str:
     """What is wrong with the settings ('' when nothing is). None: not known yet (fed by a link), not checked.
     ComfyUI leaves these checks to the node for every input its VALIDATE_INPUTS names."""
     if mode is not None and mode not in MODES:
         return f"BFS Voice Dataset: if_dataset_exists is '{mode}'; it must be one of: {', '.join(MODES)}."
-    for name, value in (("min_seconds", min_seconds), ("max_seconds", max_seconds), ("silence_db", silence_db)):
+    for name, value in (("min_seconds", min_seconds), ("max_seconds", max_seconds), ("silence_db", silence_db),
+                        ("keep_unbroken_seconds", keep_unbroken_seconds)):
         lo, hi = LIMITS[name]
         if value is not None and not (isinstance(value, (int, float)) and not isinstance(value, bool) and lo <= value <= hi):
             return f"BFS Voice Dataset: {name} is {value!r}; it must be between {lo:g} and {hi:g}."
     if min_seconds is not None and max_seconds is not None and max_seconds < min_seconds + 2:
         return f"BFS Voice Dataset: max_seconds ({max_seconds:g}) must be at least 2 more than min_seconds ({min_seconds:g})."
+    if keep_unbroken_seconds is not None and max_seconds is not None and 0 < keep_unbroken_seconds <= max_seconds:
+        # on, and yet it could keep nothing: refused, so that it is not read as "nothing was found to keep"
+        return (f"BFS Voice Dataset: keep_unbroken_seconds ({keep_unbroken_seconds:g}) must be 0 (off) or more than "
+                f"max_seconds ({max_seconds:g}).")
     return ""
 
 
@@ -783,8 +836,10 @@ def write_report(folder: str, recs: list[dict], kept: list[dict], language: str,
         for d in r["dropped"]:
             reasons[d["reason"]] = reasons.get(d["reason"], 0) + 1
         why = ", ".join(f"{k} {v}" for k, v in sorted(reasons.items(), key=lambda kv: (-kv[1], kv[0])))
+        u = sum(1 for c in mine if c.get("unbroken"))
         line = (f"  {r['name']:<{width}}  in {clock(r['seconds'])}  speech found {clock(r['speech'])}  "
-                f"kept {clock(sum(c['seconds'] for c in mine))} in {len(mine)} clips  dropped {len(r['dropped'])}" + (f": {why}" if why else ""))
+                f"kept {clock(sum(c['seconds'] for c in mine))} in {len(mine)} clips" + (f" ({u} kept whole)" if u else "") +
+                f"  dropped {len(r['dropped'])}" + (f": {why}" if why else ""))
         if r["pause_db"] is not None:
             line += f"  pauses {r['pause_db']:.0f} dB below the voice"
             if r["pause_db"] < QUIET_PAUSES_DB and r["candidates"]:
@@ -796,15 +851,30 @@ def write_report(folder: str, recs: list[dict], kept: list[dict], language: str,
     warnings += [f"  {n}" for n in notes]
     if warnings:
         lines += ["", "Warnings:"] + warnings
+    whole = [c for c in kept if c.get("unbroken")]
+    if whole:
+        lines += ["", f"Kept whole, no pause to cut at (first {min(DROPPED_SHOWN, len(whole))} of {len(whole)}):"]
+        lines += [f"  {recs[c['recording']]['name']:<{width}}  {c['wav']}  {stamp(c['start'])}-{stamp(c['end'])}  ({c['seconds']:.1f} s)"
+                  for c in whole[:DROPPED_SHOWN]]
     dropped = [(r["name"], d) for r in recs for d in r["dropped"]]
     if dropped:
         lines += ["", f"Dropped (first {min(DROPPED_SHOWN, len(dropped))} of {len(dropped)}):"]
         lines += [f"  {name:<{width}}  {stamp(d['start'])}-{stamp(d['end'])}  {d['reason']} ({d['end'] - d['start']:.1f} s)"
+                  + (", tried whole: no pause to cut at" if d.get("unbroken") else "")
+                  + (f", quietest moment {int(math.floor(d['quietest_db'] + 1e-6))} dB below the voice" if "quietest_db" in d else "")
                   for name, d in dropped[:DROPPED_SHOWN]]
+        if any(d["reason"] == "no pause to cut at" for _, d in dropped):
+            lines += ["", '"no pause to cut at": speech with no pause of 0.12 s in it. To find pauses in it, set silence_db to its '
+                          "quietest moment or lower (not under 20). To keep it whole, set keep_unbroken_seconds to a little more than "
+                          "its length (at most 30). Then make the clips again."]
     if kept:
         lines += ["", "Check before training: play the preview and read a few .txt files next to their .wav. Delete the .wav and .txt "
                       "of a clip with music, another voice or a wrong text; small text mistakes can be fixed in the .txt. Then set "
                       "if_dataset_exists to keep."]
+        if whole:
+            lines.append("Clips kept whole are long: read each one's .txt against its .wav from the first word to the last. Before a "
+                         "long training run a short one (as many steps as there are clips, at least 100): it meets every clip once, so "
+                         "a clip too long for the GPU's memory shows there.")
     return "\n".join(lines)
 
 
@@ -830,13 +900,14 @@ def keep_dataset(folder: str, st: dict) -> dict:
 
 
 def build_dataset(items, out_dir, *, mode, language, min_seconds, max_seconds, silence_db, transcribe,
-                  model_label="", progress=None, check_interrupt=None) -> dict:
+                  model_label="", progress=None, check_interrupt=None, keep_unbroken_seconds=0.0) -> dict:
     """Recordings -> a folder of clips with their texts.
 
     items: [(name, waveform [channels, samples] float, sample rate)]. transcribe(wave [samples] float mono, sample
     rate) -> (text, confidence or None); it is given the very samples that are written to the file.
+    keep_unbroken_seconds: speech with no pause to cut at is kept whole up to this length (0: off), see cut_recording.
     Returns {"folder", "report", "clips" (the manifest entries), "preview": (mono float, rate)}."""
-    problem = settings_problem(mode, min_seconds, max_seconds, silence_db)     # a linked value is only known now
+    problem = settings_problem(mode, min_seconds, max_seconds, silence_db, keep_unbroken_seconds)     # a linked value is only known now
     if problem:
         raise ValueError(problem)
     folder = os.path.abspath(out_dir)
@@ -854,7 +925,8 @@ def build_dataset(items, out_dir, *, mode, language, min_seconds, max_seconds, s
     for (name, wave, rate), prefix in zip(items, unique_prefixes([n for n, _, _ in items])):
         if check_interrupt:
             check_interrupt()
-        rec = cut_recording(wave, int(rate), min_seconds=min_seconds, max_seconds=max_seconds, silence_db=silence_db)
+        rec = cut_recording(wave, int(rate), min_seconds=min_seconds, max_seconds=max_seconds, silence_db=silence_db,
+                            keep_unbroken_seconds=keep_unbroken_seconds)
         rec.update(name=str(name), prefix=prefix, rate=int(rate))
         print(f"[BFSNodes] Voice Dataset: {name}: {clock(rec['seconds'])} in, speech {clock(rec['speech'])}, "
               f"{len(rec['candidates'])} clips to check" + (f" ({rec['note']})" if rec["note"] else ""))
@@ -873,7 +945,8 @@ def build_dataset(items, out_dir, *, mode, language, min_seconds, max_seconds, s
                 if check_interrupt:
                     check_interrupt()
                 rate, seconds = rec["rate"], (cand["end"] - cand["start"]) / rec["rate"]
-                drop = lambda reason: rec["dropped"].append({"start": cand["start"] / rate, "end": cand["end"] / rate, "reason": reason})
+                mark = {k: cand[k] for k in ("unbroken", "quietest_db") if k in cand}     # a clip kept whole stays marked
+                drop = lambda reason: rec["dropped"].append({"start": cand["start"] / rate, "end": cand["end"] / rate, "reason": reason, **mark})
                 pcm = level_clip(cand["audio"], cand["rms_db"], rate)
                 if pcm is None:
                     drop("too quiet")
@@ -901,6 +974,8 @@ def build_dataset(items, out_dir, *, mode, language, min_seconds, max_seconds, s
                              "wav_sha1": file_sha1(os.path.join(building, stem + ".wav")),
                              "text_sha1": file_sha1(os.path.join(building, stem + ".txt")),
                              "confidence": None if confidence is None else round(float(confidence), 4)})
+                if cand.get("unbroken"):
+                    kept[-1]["unbroken"] = True
                 bar.update(1)
         note = getattr(transcribe, "note", "")
         if note:
@@ -912,12 +987,14 @@ def build_dataset(items, out_dir, *, mode, language, min_seconds, max_seconds, s
             raise ValueError("BFS Voice Dataset: no clip could be made. Clips already in the folder were left as they are.\n\n" + report)
         manifest = {"made_by": MADE_BY, "format": 1, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "settings": {"language": language, "model": model_label, "min_seconds": min_seconds,
-                                 "max_seconds": max_seconds, "silence_db": silence_db},
+                                 "max_seconds": max_seconds, "silence_db": silence_db,
+                                 "keep_unbroken_seconds": keep_unbroken_seconds},
                     "clips": kept,
                     "dropped": [dict(d, source=r["name"]) for r in recs for d in r["dropped"]],
                     "recordings": [{"name": r["name"], "seconds": round(r["seconds"], 3), "speech": round(r["speech"], 3),
                                     "formed": r["formed"], "discarded": r["discarded"],
                                     "kept": sum(1 for c in kept if c["recording"] == k),
+                                    "unbroken": sum(1 for c in kept if c["recording"] == k and c.get("unbroken")),
                                     "dropped": len(r["dropped"]), "pause_db": r["pause_db"], "note": r["note"]}
                                    for k, r in enumerate(recs)]}
         with open(os.path.join(building, MANIFEST), "w", encoding="utf-8") as fh:     # written here: the swap only renames
@@ -1155,6 +1232,7 @@ class BFSVoiceDataset:
             "optional": {
                 "audio": ("AUDIO", {"tooltip": "The voice to cut, one item per recording: the vocals of a separation node, or BFS Voice Files directly for clean recordings. Not needed with keep."}),
                 "names": ("STRING", {"forceInput": True, "tooltip": "BFS Voice Files' name output, so clips are named after their recording."}),
+                "keep_unbroken_seconds": ("FLOAT", {"default": 0.0, "min": LIMITS["keep_unbroken_seconds"][0], "max": LIMITS["keep_unbroken_seconds"][1], "step": 0.5, "tooltip": "0: off. Speech with no pause to cut at is dropped (the report says 'no pause to cut at'). Set a length here, more than max_seconds and at most 30, to keep such speech whole as one long clip when it is no longer than this many seconds. Longer speech is still dropped. The report lists the clips kept whole: read their texts against the sound. Long clips need more GPU memory in training. Used when the clips are made, not with keep."}),
             },
         }
 
@@ -1175,11 +1253,11 @@ class BFSVoiceDataset:
         return resolve_folder(one(output_folder), _comfy_dirs()[1])
 
     @classmethod
-    def VALIDATE_INPUTS(cls, output_folder=None, if_dataset_exists=None, min_seconds=None, max_seconds=None):
+    def VALIDATE_INPUTS(cls, output_folder=None, if_dataset_exists=None, min_seconds=None, max_seconds=None, keep_unbroken_seconds=None):
         # Named inputs only, no **kwargs: ComfyUI skips its own range and choice checks for every input named here
         # (and for all of them with **kwargs), so settings_problem makes them. A linked input arrives as (None,).
         mode = one(if_dataset_exists)
-        problem = settings_problem(mode, one(min_seconds), one(max_seconds))
+        problem = settings_problem(mode, one(min_seconds), one(max_seconds), keep_unbroken_seconds=one(keep_unbroken_seconds))
         if problem:
             return problem
         if one(output_folder) is None or mode is None:          # fed by a link: checked when it runs
@@ -1203,7 +1281,7 @@ class BFSVoiceDataset:
         return folder_stamp(path, names)
 
     def build(self, output_folder, if_dataset_exists, language, whisper_model, min_seconds, max_seconds, silence_db,
-              audio=None, names=None):
+              audio=None, names=None, keep_unbroken_seconds=None):
         mode, language, whisper_model = one(if_dataset_exists), str(one(language) or "").strip() or "en", str(one(whisper_model) or "").strip()
         path = self._folder(output_folder)
         if not path:
@@ -1219,11 +1297,13 @@ class BFSVoiceDataset:
             wave = wave[None] if wave.dim() == 2 else wave
             for b in range(wave.shape[0]):
                 items.append((base if b == 0 else f"{os.path.splitext(base)[0]}_{b + 1}", wave[b], int(a["sample_rate"])))
+        keep = one(keep_unbroken_seconds)                       # not in a prompt saved before 1.130.0: off
         engine = LazyTranscriber(lambda: _make_transcriber(whisper_model, language))
         try:
             out = build_dataset(items, path, mode=mode, language=language, min_seconds=float(one(min_seconds)),
                                 max_seconds=float(one(max_seconds)), silence_db=float(one(silence_db)), transcribe=engine,
-                                model_label=whisper_model, progress=_progress, check_interrupt=_check_interrupt)
+                                model_label=whisper_model, progress=_progress, check_interrupt=_check_interrupt,
+                                keep_unbroken_seconds=0.0 if keep is None else float(keep))
         finally:
             engine.close()
         wave, rate = out["preview"]

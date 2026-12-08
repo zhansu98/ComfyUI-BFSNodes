@@ -26,6 +26,7 @@ BFS Voice Files --audio--> Mel-Band RoFormer Sampler --vocals--> BFS Voice Datas
 | `min_seconds` | 3 | Shortest clip to keep. |
 | `max_seconds` | 12 | Longest clip. Lower it if training runs out of GPU memory. |
 | `silence_db` | 35 | How much quieter than the voice a moment must be to count as a pause. |
+| `keep_unbroken_seconds` | 0 (off) | Speech with no pause to cut at is kept whole, as one long clip, when it is no longer than this. More than `max_seconds`, at most 30. See *Speech with no pause*. |
 
 ## What it does to each recording
 
@@ -33,8 +34,8 @@ BFS Voice Files --audio--> Mel-Band RoFormer Sampler --vocals--> BFS Voice Datas
 2. Finds the phrases: sound separated by pauses of 0.3 s or more.
 3. Joins phrases into clips of `min_seconds` to `max_seconds`. A clip ends at a pause; a pause longer than one
    second is never inside a clip.
-4. Speech longer than a clip may be is cut at a short pause. Speech with no pause at all is dropped: nothing is
-   ever cut in the middle of sound.
+4. Speech longer than a clip may be is cut at a short pause. Speech with no pause at all is dropped, or kept whole
+   when `keep_unbroken_seconds` allows it: nothing is ever cut in the middle of sound.
 5. Keeps 0.1 s before the first sound and 0.2 s after the last, never more than 0.3 s of silence at either end.
 6. Drops clips that are too short, distorted (recorded too loud), mostly silence, or too quiet.
 7. Brings the speech of every clip to the same level, with one gain per clip.
@@ -50,7 +51,7 @@ trainer converts to its own rate itself.
 |---|---|
 | `dataset_folder` | The folder with the clips. |
 | `report` | What was kept and dropped per recording, and why. Also saved as `bfs_voice_report.log`. |
-| `preview` | Up to eight kept clips one after another, to listen to. |
+| `preview` | Up to eight kept clips one after another, to listen to (90 seconds at most, so fewer when clips are long). |
 | `clips` | Number of clips. One pass over them in training is this many steps. |
 
 ## Check the clips before training
@@ -65,6 +66,43 @@ Play the preview, read the report, and open a few `.txt` files next to their `.w
 - Whisper tidies speech: it drops "um", repeated words, and writes numbers as digits. Fix small mistakes in the
   `.txt`, or delete the pair.
 - After changing anything by hand, set `if_dataset_exists` to `keep`.
+
+## Speech with no pause
+
+A pause is a moment of 0.12 s or more that is at least `silence_db` dB quieter than the voice. Speech that is
+longer than `max_seconds` and has no such moment cannot be cut without cutting into sound, so it is dropped. The
+report lists it:
+
+    recording  00:09.5-00:34.8  no pause to cut at (25.2 s), quietest moment 31 dB below the voice
+
+"Quietest moment" is the quietest 0.12 s inside that speech, measured against the level of the voice. There are
+two ways to use such speech:
+
+- **Find pauses in it.** Set `silence_db` to that figure or lower (here 31 or less): that moment then counts as a
+  pause. This changes every clip, because all shallower dips count as pauses too, and such a dip can sit inside a
+  word. A figure under 20 means the voice never really stops there; `silence_db` cannot go that low.
+- **Keep it whole.** Set `keep_unbroken_seconds` to a little more than the length shown (here 25.5). Every such
+  stretch of up to that length becomes one long clip, from the pause before it to the pause after it. Longer
+  stretches are still dropped. The length that counts is the one in the report: the 0.1 s and 0.2 s of room at
+  the ends are given up when the clip would otherwise be too long.
+
+With `keep_unbroken_seconds`:
+
+- The other clips are exactly the ones made without it, under the same names. Clips kept whole get the numbers
+  after them. The report lists them under "Kept whole", and `bfs_voice_dataset.json` marks them `"unbroken": true`.
+- They pass the same checks as every clip. A stretch that was tried and dropped by a check is marked "tried whole"
+  in the report.
+- Read the `.txt` of each against its `.wav`, from the first word to the last. Whisper writes down 25 seconds of
+  fast speech less surely than 8.
+- Long clips need more GPU memory in training, and a step on one takes longer. VoxCPM's own guide allows clips of
+  3 to 30 s; the trainer pack's guide says 3 to 10 s works best and warns of memory above 15 s. The trainer meets
+  every clip once in its first pass (as many steps as there are clips), so a clip that does not fit stops the run
+  early, not hours later. To be sure, train as many steps as there are clips (at least 100) before a long run.
+- More clips with the same `max_steps` means fewer passes over each clip: 3000 steps are about 83 passes over 36
+  clips and about 67 over 45. Compare more than one saved file by ear.
+- The setting is used when the clips are made; with `if_dataset_exists` on `keep` nothing is cut. If you corrected
+  the clips of a folder by hand, make the new set in another `output_folder`: `replace` stops at hand edits and
+  `replace even if edited` discards them.
 
 ## The output folder
 
@@ -126,3 +164,4 @@ ComfyUI before listening to the model without one. More `steps` on that node gav
   speech can lose a third of a recording this way. Raise `max_seconds` (up to 30), or lower `silence_db` so that
   shallower dips count as pauses, and make the clips again (with `if_dataset_exists` on `replace`; on `keep`
   nothing is cut).
+  Or keep such speech whole with `keep_unbroken_seconds`: see *Speech with no pause*.

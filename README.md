@@ -310,5 +310,12 @@ Connect BFS Voice Files' `name` to BFS Voice Dataset's `names`, and `dataset_fol
   edits without being told to, deletes only clips it wrote itself, and refuses a folder that holds files but no list
   of its own clips, or clips it did not write.
 
+Speech with no pause (1.130.0): fluent speech that is longer than a clip and has no pause in it was dropped whole
+("no pause to cut at"). The report now says for each such stretch how quiet its quietest moment is, so you can
+see whether a lower `silence_db` would find a pause there. The new setting `keep_unbroken_seconds` (off by
+default) keeps such a stretch whole as one long clip, up to the length you set (at most 30 seconds); the other
+clips stay exactly as they were. Long clips need more GPU memory in training, and more clips with the same
+`max_steps` means fewer passes over each.
+
 See [`web/js/docs/BFSVoiceDataset.md`](web/js/docs/BFSVoiceDataset.md) and
 [`web/js/docs/BFSVoiceFiles.md`](web/js/docs/BFSVoiceFiles.md).
