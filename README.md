@@ -317,5 +317,9 @@ default) keeps such a stretch whole as one long clip, up to the length you set (
 clips stay exactly as they were. Long clips need more GPU memory in training, and more clips with the same
 `max_steps` means fewer passes over each.
 
+Recordings still being copied (1.130.1): a recording that is still uploading reads without any error, only as far
+as it has arrived, so most of it could go missing unnoticed. BFS Voice Files now stops the run when any file directly in the
+folder was changed less than 30 seconds ago; queue again when nothing in the folder has changed for 30 seconds.
+
 See [`web/js/docs/BFSVoiceDataset.md`](web/js/docs/BFSVoiceDataset.md) and
 [`web/js/docs/BFSVoiceFiles.md`](web/js/docs/BFSVoiceFiles.md).

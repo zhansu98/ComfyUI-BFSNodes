@@ -17,6 +17,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import time
 import uuid
 import wave as wave_file
@@ -53,6 +54,7 @@ MAX_CHARS_PER_S = 35.0
 MIN_CONFIDENCE = -1.0       # mean log-probability of the text (Whisper's own threshold)
 PCM_SCALE = 32767
 MIN_SAMPLE_RATE = 16000
+COPYING_S = 30.0            # a file changed less than this long ago may still be arriving (an upload, a copy)
 QUIET_PAUSES_DB = 45.0      # pauses less than this below the voice: background is left, the report warns
 
 MANIFEST = "bfs_voice_dataset.json"
@@ -69,7 +71,7 @@ DROPPED_SHOWN = 40
 one = lambda v: v[0] if isinstance(v, (list, tuple)) and v else v     # ComfyUI: a list, or (None,) for a linked input
 
 
-# ---------------------------------------------------------------- ComfyUI, behind three functions tests replace
+# ---------------------------------------------------------------- ComfyUI and the clock, behind functions tests replace
 
 def _comfy_dirs() -> tuple[str, str, str]:
     """(input, output, models) folders of this ComfyUI."""
@@ -88,6 +90,11 @@ def _progress(total: int):
     except Exception:
         return _NoBar()
     return ProgressBar(max(1, int(total)))
+
+
+def _now() -> float:
+    """The clock; tests replace it."""
+    return time.time()
 
 
 def _check_interrupt() -> None:
@@ -159,6 +166,29 @@ def media_seconds(path: str) -> float:
     return 0.0
 
 
+def still_copying(folder: str, now: float) -> list[str]:
+    """The files directly in the folder that were last changed less than COPYING_S from `now`, in name order.
+
+    A recording that is still arriving reads without any error, as far as it has come, so only its length would
+    tell. Every file counts, not only the recordings: many tools copy under another name ('.a.mp3.Xy12Ab',
+    'a.mp3.filepart') and rename at the end, and until then the recording is simply not there. Folders do not count.
+    Either side of `now` counts: the clock of a network drive may run ahead. A date far ahead is a wrong date, not
+    a copy, and never blocks."""
+    try:
+        names = sorted(os.listdir(folder), key=lambda n: (n.casefold(), n))
+    except OSError:
+        return []                   # no such folder: the reader says so
+    fresh = []
+    for n in names:
+        try:
+            st = os.stat(os.path.join(folder, n))
+        except OSError:
+            continue                # gone meanwhile (a temporary name that was renamed): the next look sees the new one
+        if stat.S_ISREG(st.st_mode) and abs(now - st.st_mtime) < COPYING_S:
+            fresh.append(n)
+    return fresh
+
+
 def read_audio(path: str) -> tuple[torch.Tensor, int]:
     """The first sound track of a file as float32 [channels, samples] at the file's own rate (one or two channels;
     more are averaged to one). The file is only read."""
@@ -202,7 +232,7 @@ class BFSVoiceFiles:
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {
-            "folder": ("STRING", {"default": "voice_in", "tooltip": "Folder with your recordings: wav, mp3, m4a, flac, ogg, opus, aac, or the sound of mp4, mov, mkv, webm videos. A plain name is looked up inside ComfyUI's input folder; a full path is used as it is. Only the files directly in the folder are read, in name order. The files are only read, never changed."}),
+            "folder": ("STRING", {"default": "voice_in", "tooltip": "Folder with your recordings: wav, mp3, m4a, flac, ogg, opus, aac, or the sound of mp4, mov, mkv, webm videos. A plain name is looked up inside ComfyUI's input folder; a full path is used as it is. Only the files directly in the folder are read, in name order. The files are only read, never changed. A file changed less than 30 seconds ago stops the run: it may still be copying."}),
             "max_total_minutes": ("INT", {"default": 120, "min": 1, "max": 1440, "tooltip": "Stops before loading when the files together are longer than this. All files are held in memory at once: about 21 MB per minute, three times that with a separation node after this one."}),
         }}
 
@@ -245,6 +275,11 @@ class BFSVoiceFiles:
         names = list_media(path)
         if not names:
             raise ValueError(f"BFS Voice Files: no recording in '{path}'.")
+        fresh = still_copying(path, _now())
+        if fresh:
+            who = f"'{fresh[0]}' was" if len(fresh) == 1 else f"'{fresh[0]}' and {len(fresh) - 1} more were"
+            raise ValueError(f"BFS Voice Files: {who} changed less than {COPYING_S:g} seconds ago and may still be copying. "
+                             f"Nothing was loaded. Queue again when nothing in the folder has changed for {COPYING_S:g} seconds.")
         total = sum(media_seconds(os.path.join(path, n)) for n in names)
         if total > int(max_total_minutes) * 60:
             raise ValueError(f"BFS Voice Files: the {len(names)} recordings in '{path}' are {clock(total)} long together, more than max_total_minutes ({int(max_total_minutes)}). "

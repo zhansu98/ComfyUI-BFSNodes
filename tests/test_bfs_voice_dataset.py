@@ -10,6 +10,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -154,10 +155,12 @@ class TempCase(unittest.TestCase):
         (self.tmp / "input").mkdir()
         (self.tmp / "output").mkdir()
         (self.tmp / "models").mkdir()
-        # ComfyUI is reached only through these three; other test modules leave partial stand-ins of it in sys.modules
+        # ComfyUI is reached only through the first three; other test modules leave partial stand-ins of it in sys.modules
         self.bars, self.interrupt_checks = [], []
+        self.real_now = V._now
         for name, fake in (("_comfy_dirs", lambda: (str(self.tmp / "input"), str(self.tmp / "output"), str(self.tmp / "models"))),
-                           ("_progress", self._bar), ("_check_interrupt", lambda: self.interrupt_checks.append(1))):
+                           ("_progress", self._bar), ("_check_interrupt", lambda: self.interrupt_checks.append(1)),
+                           ("_now", lambda: time.time() + 3600.0)):      # the tests read files they wrote a moment ago
             p = patch.object(V, name, fake)
             p.start()
             self.addCleanup(p.stop)
@@ -312,6 +315,152 @@ class VoiceFilesTest(TempCase):
         st = os.stat(d / "a.wav")
         os.utime(d / "a.wav", ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
         self.assertNotEqual(third, V.BFSVoiceFiles.IS_CHANGED(folder="voice_in", max_total_minutes=120))
+
+    # ---- a recording that is still being copied (1.130.1)
+
+    def aged(self, d, **ages):
+        """Writes one recording per name, last changed that many seconds before the returned time."""
+        now = 1_800_000_000.0
+        for n, age in ages.items():
+            write_wav(d / f"{n}.wav", speech(0.5), SR)
+            os.utime(d / f"{n}.wav", (now - age, now - age))
+        return now
+
+    def test_a_recording_changed_a_moment_ago_stops_the_run_before_anything_is_read(self):
+        d = self.recordings()
+        now = self.aged(d, a=3600, b=4)
+        with patch.object(V, "_now", lambda: now), patch.object(V, "read_audio", side_effect=AssertionError("decoded")), \
+                patch.object(V, "media_seconds", side_effect=AssertionError("header read")):
+            with self.assertRaises(ValueError) as cm:
+                V.BFSVoiceFiles().load("voice_in")
+        self.assertEqual(str(cm.exception), "BFS Voice Files: 'b.wav' was changed less than 30 seconds ago and may still be copying. "
+                                            "Nothing was loaded. Queue again when nothing in the folder has changed for 30 seconds.")
+        self.assertEqual(self.bars, [])                                    # stopped before the first file
+
+    def test_the_wait_is_thirty_seconds(self):
+        d = self.recordings()
+        now = self.aged(d, a=29)
+        with patch.object(V, "_now", lambda: now):
+            with self.assertRaises(ValueError) as cm:
+                V.BFSVoiceFiles().load("voice_in")
+            self.assertIn("may still be copying", str(cm.exception))
+        with patch.object(V, "_now", lambda: now + 2):                     # 31 seconds after the last change
+            audio, names = V.BFSVoiceFiles().load("voice_in")
+        self.assertEqual((names, len(audio)), (["a.wav"], 1))
+        self.assertEqual(V.COPYING_S, 30.0)
+        self.assertEqual(V.still_copying(str(d), now + 1), [])            # exactly 30 seconds: "less than" no longer holds
+        self.assertEqual(V.still_copying(str(d), now + 0.5), ["a.wav"])
+
+    def test_several_fresh_recordings_are_counted_and_the_first_is_named(self):
+        d = self.recordings()
+        now = self.aged(d, a=2, b=3600, c=10, e=0)
+        with patch.object(V, "_now", lambda: now):
+            with self.assertRaises(ValueError) as cm:
+                V.BFSVoiceFiles().load("voice_in")
+        self.assertIn("'a.wav' and 2 more were changed less than 30 seconds ago and may still be copying.", str(cm.exception))
+        self.assertNotIn("b.wav", str(cm.exception))
+        self.assertEqual(V.still_copying(str(d), now), ["a.wav", "c.wav", "e.wav"])
+        self.assertEqual(V.still_copying(str(d / "gone"), now), [])                     # a missing folder is the reader's to report
+
+    def test_two_fresh_recordings_are_worded_as_two(self):
+        d = self.recordings()
+        now = self.aged(d, a=2, b=5, c=3600)
+        with patch.object(V, "_now", lambda: now):
+            with self.assertRaises(ValueError) as cm:
+                V.BFSVoiceFiles().load("voice_in")
+        self.assertIn("'a.wav' and 1 more were changed less than 30 seconds ago", str(cm.exception))
+
+    def test_a_copy_under_another_name_stops_the_run_too(self):
+        # rsync writes '.c.mp3.Xy12Ab', WinSCP 'c.mp3.filepart', a browser 'c.mp3.part': the recording is not there yet
+        for partial in (".c.wav.Xy12Ab", "c.wav.filepart", "c.wav.part"):
+            with self.subTest(partial=partial):
+                d = self.recordings("in_" + partial.strip(".").replace(".", "_"))
+                now = self.aged(d, a=3600, b=3600)
+                (d / partial).write_bytes(b"half a recording")
+                os.utime(d / partial, (now - 1, now - 1))
+                with patch.object(V, "_now", lambda: now), patch.object(V, "read_audio", side_effect=AssertionError("decoded")):
+                    with self.assertRaises(ValueError) as cm:
+                        V.BFSVoiceFiles().load(d.name)
+                self.assertIn(f"'{partial}' was changed less than 30 seconds ago and may still be copying.", str(cm.exception))
+                with patch.object(V, "_now", lambda: now + 60):
+                    self.assertEqual(V.BFSVoiceFiles().load(d.name)[1], ["a.wav", "b.wav"])
+
+    def test_a_file_that_is_no_recording_stops_the_run_too(self):
+        # the cost of looking at every file: a note saved a moment ago, a browser's 'Unconfirmed 4711.crdownload'
+        d = self.recordings()
+        now = self.aged(d, a=3600)
+        for other, data in (("notes.txt", b"x"), ("Unconfirmed 4711.crdownload", b"half"), ("empty.bin", b"")):
+            with self.subTest(other=other):
+                (d / other).write_bytes(data)
+                os.utime(d / other, (now - 1, now - 1))
+                with patch.object(V, "_now", lambda: now):
+                    with self.assertRaises(ValueError) as cm:
+                        V.BFSVoiceFiles().load("voice_in")
+                self.assertIn(f"'{other}' was changed less than 30 seconds ago", str(cm.exception))
+                os.remove(d / other)
+
+    def test_fresh_files_are_named_in_name_order_whatever_their_case(self):
+        d = self.recordings()
+        now = self.aged(d, b=1, C=1, a=1, Z=1)
+        self.assertEqual(V.still_copying(str(d), now), ["a.wav", "b.wav", "C.wav", "Z.wav"])
+        with patch.object(V.os, "listdir", lambda folder: ["Z.wav", "C.wav", "b.wav", "a.wav"]):     # a drive lists in any order
+            self.assertEqual(V.still_copying(str(d), now), ["a.wav", "b.wav", "C.wav", "Z.wav"])
+
+    def test_a_name_that_is_gone_before_it_is_looked_at_is_passed_over(self):
+        d = self.recordings()
+        now = self.aged(d, a=3600, b=4)
+        seen = sorted(os.listdir(d)) + [".c.wav.Xy12Ab"]                  # renamed at the end of its copy, a moment ago
+        with patch.object(V.os, "listdir", lambda folder: seen):
+            self.assertEqual(V.still_copying(str(d), now), ["b.wav"])
+
+    def test_a_subfolder_never_stops_the_run(self):
+        d = self.recordings()
+        now = self.aged(d, a=3600)
+        (d / "sub").mkdir()
+        (d / "sub" / "inner.wav").write_bytes(b"x")
+        for p in (d / "sub" / "inner.wav", d / "sub"):                     # only the files directly in the folder are read
+            os.utime(p, (now - 1, now - 1))
+        with patch.object(V, "_now", lambda: now):
+            self.assertEqual(V.still_copying(str(d), now), [])
+            self.assertEqual(V.BFSVoiceFiles().load("voice_in")[1], ["a.wav"])
+
+    def test_a_full_path_is_checked_like_a_plain_name(self):
+        d = self.tmp / "elsewhere"
+        d.mkdir()
+        now = self.aged(d, a=4)
+        with patch.object(V, "_now", lambda: now):
+            with self.assertRaises(ValueError) as cm:
+                V.BFSVoiceFiles().load(str(d))
+            self.assertIn("may still be copying", str(cm.exception))
+        with patch.object(V, "_now", lambda: now + 60):
+            self.assertEqual(V.BFSVoiceFiles().load(str(d))[1], ["a.wav"])
+
+    def test_the_tooltip_says_that_a_fresh_file_stops_the_run(self):
+        tip = V.BFSVoiceFiles.INPUT_TYPES()["required"]["folder"][1]["tooltip"]
+        self.assertIn("A file changed less than 30 seconds ago stops the run: it may still be copying.", tip)
+
+    def test_a_clock_that_runs_ahead_is_fresh_too_but_a_date_far_ahead_never_blocks(self):
+        d = self.recordings()
+        now = self.aged(d, a=-10)                                          # a network drive whose clock is 10 seconds ahead
+        with patch.object(V, "_now", lambda: now):
+            with self.assertRaises(ValueError) as cm:
+                V.BFSVoiceFiles().load("voice_in")
+        self.assertIn("'a.wav' was changed less than 30 seconds ago", str(cm.exception))
+        for ahead, stops in ((29, True), (31, False), (86400, False)):      # a wrong date on the file would wait for ever
+            os.utime(d / "a.wav", (now + ahead, now + ahead))
+            self.assertEqual(V.still_copying(str(d), now), ["a.wav"] if stops else [], ahead)
+        with patch.object(V, "_now", lambda: now):
+            self.assertEqual(len(V.BFSVoiceFiles().load("voice_in")[0]), 1)
+
+    def test_a_recording_written_just_now_is_refused_by_the_real_clock(self):
+        d = self.recordings()
+        write_wav(d / "a.wav", speech(0.5), SR)
+        with patch.object(V, "_now", self.real_now):                       # no stand-in: the clock the node runs with
+            self.assertLess(abs(V._now() - time.time()), 5.0)
+            with self.assertRaises(ValueError) as cm:
+                V.BFSVoiceFiles().load("voice_in")
+        self.assertIn("may still be copying", str(cm.exception))
+        self.assertEqual(len(V.BFSVoiceFiles().load("voice_in")[0]), 1)    # the same file, an hour later
 
     def test_plain_name_is_inside_the_input_folder_full_path_as_given(self):
         base = str(self.tmp / "input")
@@ -1992,7 +2141,7 @@ class NodeTest(TempCase):
         self.assertEqual(text.count("**VOICE_NODE_DISPLAY_NAME_MAPPINGS,"), 1)
         before = text[:text.index("from .bfs_voice_dataset import")]
         self.assertTrue(before.rstrip().endswith("try:"))
-        self.assertIn('version = "1.130.0"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('version = "1.130.1"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     def test_keep_unbroken_seconds_is_the_last_widget_and_off_by_default(self):
         ds = V.BFSVoiceDataset.INPUT_TYPES()
@@ -2355,6 +2504,19 @@ class DocsTest(unittest.TestCase):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         for text in ("(1.130.0)", "keep_unbroken_seconds", "fewer passes over each"):
             self.assertIn(text, readme, text)
+
+    def test_docs_say_that_a_recording_still_being_copied_stops_the_run(self):
+        doc = (ROOT / "web" / "js" / "docs" / "BFSVoiceFiles.md").read_text(encoding="utf-8")
+        for text in ("changed less than 30 seconds ago", "still being copied", "reads without any error", "a copy that stalls",
+                     "compare the length", "Any file directly in the folder counts", "temporary name",
+                     "when nothing in the folder has changed for 30\n  seconds", "clock differs", "filled by another node",
+                     "started after the check"):
+            self.assertIn(text, doc, text)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        for text in ("(1.130.1)", "any file directly in the\nfolder was changed less than 30 seconds ago"):
+            self.assertIn(text, readme, text)
+        for stale in (doc, readme, V.BFSVoiceFiles.INPUT_TYPES()["required"]["folder"][1]["tooltip"]):
+            self.assertNotIn("Wait until the copy has finished", stale)
 
 
 if __name__ == "__main__":
