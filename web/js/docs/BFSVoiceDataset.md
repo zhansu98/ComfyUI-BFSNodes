@@ -101,8 +101,9 @@ whatever it was trained with: trained with alpha 32 it is applied at half streng
 The trainer learns from one clip per step, so it needs far more steps than there are clips. In the first real run
 (36 clips, about 5 minutes of speech) 300 steps changed nothing one could hear, at 2000 the voice began to come
 through, and 3000 was clearly better. Start with `max_steps` 3000, saving every 300 steps, and compare the saved files
-by ear in VoxCPM TTS. The loss printed in the log is that of a single clip and stays near the same value throughout:
-it does not tell how well the voice was learned.
+by ear in VoxCPM TTS. In that run the loss printed in the log (one clip's, every ten steps) stayed between about
+0.68 and 0.80 from the first step to the last, so it did not show how well the voice was learned. A loss of 0.0000
+or NaN is another matter: that run is broken, stop it.
 
 When comparing in VoxCPM TTS: choosing `lora_name` None does not switch off a LoRA that is already loaded, so restart
 ComfyUI before listening to the model without one. More `steps` on that node gave cleaner speech.
@@ -123,4 +124,5 @@ ComfyUI before listening to the model without one. More `steps` on that node gav
 - Recordings below 16 kHz are not used.
 - A phrase longer than `max_seconds` with no pause in it is dropped ("no pause to cut at" in the report). Fluent
   speech can lose a third of a recording this way. Raise `max_seconds` (up to 30), or lower `silence_db` so that
-  shallower dips count as pauses, and make the clips again.
+  shallower dips count as pauses, and make the clips again (with `if_dataset_exists` on `replace`; on `keep`
+  nothing is cut).
