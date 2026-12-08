@@ -144,6 +144,12 @@ try:
 except Exception as _e:  # noqa
     print(f"[BFSNodes] Voice dataset nodes not loaded: {_e!r}")
     VOICE_NODE_CLASS_MAPPINGS, VOICE_NODE_DISPLAY_NAME_MAPPINGS = {}, {}
+try:
+    from .bfs_voice_tone import NODE_CLASS_MAPPINGS as TONE_NODE_CLASS_MAPPINGS
+    from .bfs_voice_tone import NODE_DISPLAY_NAME_MAPPINGS as TONE_NODE_DISPLAY_NAME_MAPPINGS
+except Exception as _e:  # noqa
+    print(f"[BFSNodes] Voice tone node not loaded: {_e!r}")
+    TONE_NODE_CLASS_MAPPINGS, TONE_NODE_DISPLAY_NAME_MAPPINGS = {}, {}
 
 try:
     from .minimax_h3_clip_video import NODE_CLASS_MAPPINGS as H3CLIP_NODE_CLASS_MAPPINGS
@@ -195,6 +201,7 @@ NODE_CLASS_MAPPINGS = {
     **VCMP_NODE_CLASS_MAPPINGS,
     **SEGPICK_NODE_CLASS_MAPPINGS,
     **VOICE_NODE_CLASS_MAPPINGS,
+    **TONE_NODE_CLASS_MAPPINGS,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -233,6 +240,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     **VCMP_NODE_DISPLAY_NAME_MAPPINGS,
     **SEGPICK_NODE_DISPLAY_NAME_MAPPINGS,
     **VOICE_NODE_DISPLAY_NAME_MAPPINGS,
+    **TONE_NODE_DISPLAY_NAME_MAPPINGS,
 }
 
 WEB_DIRECTORY = "./web/js"

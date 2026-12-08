@@ -323,3 +323,13 @@ folder was changed less than 30 seconds ago; queue again when nothing in the fol
 
 See [`web/js/docs/BFSVoiceDataset.md`](web/js/docs/BFSVoiceDataset.md) and
 [`web/js/docs/BFSVoiceFiles.md`](web/js/docs/BFSVoiceFiles.md).
+
+### BFS Voice Tone (1.131.0)
+
+A gentle tone control for generated speech, to put after VoxCPM TTS. VoxCPM2 hears sound only up to 8 kHz and makes
+up everything above that, and that made-up top can sound tinny (in the voice it was made for, with a LoRA and
+without one). `highs_cut_db` (default 5, half of it reached at `highs_from_hz` 7500) turns the highs down;
+`body_boost_db` (off by default, around `body_hz` 200) lifts the body of a thin voice. With both at 0 the sound is handed on untouched. The length and the sample rate stay, and a
+result that would go above full scale is turned down just far enough.
+
+See [`web/js/docs/BFSVoiceTone.md`](web/js/docs/BFSVoiceTone.md).
