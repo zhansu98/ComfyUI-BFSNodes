@@ -333,3 +333,47 @@ without one). `highs_cut_db` (default 5, half of it reached at `highs_from_hz` 7
 result that would go above full scale is turned down just far enough.
 
 See [`web/js/docs/BFSVoiceTone.md`](web/js/docs/BFSVoiceTone.md).
+
+### BFS Voice Pick / BFS Voice Convert / BFS Voice Join (1.132.0)
+
+Three nodes that replace one voice in a recording by a trained voice and leave everything else as it is: the other
+voices, the pauses, the background.
+
+- **BFS Voice Pick** finds the stretches of one voice in a voice track by its pitch. With the defaults it picks all
+  speech; its report shows the pitch it found, and when there are two voices it proposes the value to set to pick
+  only the lower or only the higher one. Its outputs are the picked voice and everything else, as two sounds that
+  add up to the input.
+- **BFS Voice Convert** gives the picked speech another voice, with a voice trained in
+  [Applio](https://github.com/IAHispano/Applio) (RVC). The words, the melody and the timing stay. The speech is
+  first moved to the pitch of the new voice, by whole semitones, because a voice sounds like itself only near the
+  pitch it was trained at.
+- **BFS Voice Join** puts the new voice back where the old one was, as loud as the old one, over the rest of the
+  voice track and the background.
+
+Wiring (the separation node is from [ComfyUI-MelBandRoFormer](https://github.com/kijai/ComfyUI-MelBandRoFormer)):
+
+```text
+Mel-Band RoFormer Sampler (vocals) -> BFS Voice Pick (voice) -> BFS Voice Convert -> BFS Voice Join -> the finished sound
+```
+
+Connect also BFS Voice Pick's `rest` and `pick` to BFS Voice Join, and the sampler's `instruments` to its
+`background`. Play `voice` and `rest` with Preview Audio before converting, to hear what will be replaced.
+
+- **Applio is not part of this pack.** Install it yourself in a folder and a Python of its own, and train the voice
+  there. BFS Voice Convert runs Applio's command line as a separate program. It looks for Applio in the folder
+  set by the environment variable `BFS_APPLIO_FOLDER` (on Linux and macOS, when that is not set, in
+  `/workspace/vc_test/applio`), never in a folder named in the workflow. There it looks for `core.py`, Applio's
+  Python (`.venv/bin/python` or `.venv/Scripts/python.exe`), the voice file `logs/NAME/NAME_..e_..s.pth`, its index `logs/NAME/NAME.index`, and (to find the new voice's pitch by itself)
+  `logs/NAME/f0_voiced`. It was written against Applio at commit `804d930`.
+- Applio converts without the index, and without an error, when it cannot find or read it. The node stops in
+  those cases instead, and its report names the voice file and the index it used.
+- Voices are told apart by pitch only: a low and a high voice part well, two voices of about the same pitch do not.
+- What it cannot do: part two people talking at once; remove what the separation left of the old voice in the
+  background (it stays, faintly, under the new one); keep the old voice's place in a stereo sound (the new voice
+  sits in the middle).
+- Wind or music under the speech is converted with it and comes out as noise. Separate the voice first, and turn
+  the background down with `background_gain_db` if it is too loud.
+
+See [`web/js/docs/BFSVoicePick.md`](web/js/docs/BFSVoicePick.md),
+[`web/js/docs/BFSVoiceConvert.md`](web/js/docs/BFSVoiceConvert.md) and
+[`web/js/docs/BFSVoiceJoin.md`](web/js/docs/BFSVoiceJoin.md).
