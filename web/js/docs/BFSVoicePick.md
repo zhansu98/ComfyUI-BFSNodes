@@ -32,8 +32,7 @@ Give it a voice track without music or noise: the `vocals` of Mel-Band RoFormer 
 1. Run it with the defaults and read the report. When it finds two voices it says so and proposes a value:
 
    ```text
-   Two groups of pitch: around 120 Hz (117 to 123, 2.0 s) and around 330 Hz (321 to 339, 2.0 s).
-   To pick only the lower one set pitch_high_hz to 200; only the higher one: pitch_low_hz 200.
+   Two groups of pitch: around 120 Hz (117 to 123, 2.0 s) and around 330 Hz (321 to 339, 2.0 s). To pick only the lower one set pitch_high_hz to 200; only the higher one: pitch_low_hz 200.
    ```
 
 2. Set that value, run again, and play `voice` and `rest`. `voice` should hold only the voice to replace, `rest`

@@ -18,7 +18,7 @@ when it is not set, the node looks in `/workspace/vc_test/applio`. The report na
 | in the Applio folder | what it is |
 |---|---|
 | `core.py` | Applio's command line. |
-| `.venv/bin/python` (Linux) or `.venv/Scripts/python.exe` (Windows) | Applio's own Python. |
+| `.venv/bin/python` (Linux), or on Windows `.venv/Scripts/python.exe` or `env/python.exe` (what Applio's own installer makes) | Applio's own Python. |
 | `logs/NAME/NAME_150e_19800s.pth` | A trained voice: the name, the epochs, the steps. Files beginning with `G_` or `D_` are training state, not a voice. |
 | `logs/NAME/NAME.index` | The voice's index file (not needed with `index_rate` 0). |
 | `logs/NAME/f0_voiced/` | The pitch of the training clips, written by Applio's training. Only read when `new_voice_hz` is 0. |
@@ -76,6 +76,17 @@ a piece can come back a hundredth of a second early for every cut Applio makes t
   and put back exactly where it was. The report says how many pieces there were and where it had to cut without
   a silence of more than 0.2 s; listen there if something sounds wrong. Applio starts once for every piece and
   loads its models every time, so a long video takes a while: raise `max_minutes` when the run stops for that.
+- **How long it takes.** After the first piece of a long sound the console says how long that piece took and how
+  long all pieces take at that pace, beside `max_minutes`. From the fourth piece on the node looks before every
+  piece whether the pieces that are left fit into the time that is left, each counted at the time of the fastest
+  piece so far (a shorter piece as shorter); while fewer than seven pieces are done, at only four fifths of that
+  time. When they do not fit, it starts no further piece and stops there, and names a value to set when there is
+  one: what all pieces take at the pace so far, and a quarter more, up to 180, the most `max_minutes` can be set to.
+  Both are judged from the pieces that are done, and both can be wrong. If the pieces to come are faster than every
+  piece so far, a run that would have fitted is stopped. If they are longer than the pieces done, the stop can come
+  late or not at all, and the value named can be too low: the next run may then stop again, or work to the end of
+  `max_minutes`. A sound of fewer than four pieces is never stopped early. The pieces converted before a stop are
+  not kept.
 - Silence does not always stay silent. Applio turns silence into faint noise or a low held tone. BFS Voice Join
   takes it out again, because it lets the new voice through only where the old one was picked; you hear it only
   when you play this node's `audio` by itself. Two things do stay silent: a sound that is silent altogether
@@ -83,7 +94,15 @@ a piece can come back a hundredth of a second early for every cut Applio makes t
 - Before Applio starts, ComfyUI is asked to free memory on the graphics card: Applio is a program of its own and
   needs some.
 - Cancelling the run in ComfyUI ends Applio as well. The files handed to Applio and written by it are in a
-  folder of their own inside ComfyUI's temp folder and are removed afterwards.
+  folder of their own inside ComfyUI's temp folder and are removed afterwards. One thing is kept: the node has
+  Applio keep its settings file (`config.json`) in a folder `applio-config` beside the Applio folder, not in
+  your home folder, so that settings saved there by another use of Applio change nothing here. Applio makes that
+  folder at its first run; it is small and stays.
+- **What is named.** The report, the messages and the console name the Applio folder, the voice and its files,
+  and the last lines Applio printed. A preview node keeps the text it shows, so a workflow saved after a run can
+  carry the report with these names: look before you pass the workflow on. Applio is started with ComfyUI's
+  environment (what belongs to ComfyUI's own Python is left out), so whatever is set there, access tokens too,
+  is there for Applio.
 - A voice trained further under the same file name is noticed: the node runs again when the voice file or the
   index has changed. Not when `voice`, `voice_file` or `index_rate` come from another node: then change any
   setting of this node to convert anew.

@@ -2141,7 +2141,7 @@ class NodeTest(TempCase):
         self.assertEqual(text.count("**VOICE_NODE_DISPLAY_NAME_MAPPINGS,"), 1)
         before = text[:text.index("from .bfs_voice_dataset import")]
         self.assertTrue(before.rstrip().endswith("try:"))
-        self.assertIn('version = "1.132.0"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('version = "1.133.0"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     def test_keep_unbroken_seconds_is_the_last_widget_and_off_by_default(self):
         ds = V.BFSVoiceDataset.INPUT_TYPES()

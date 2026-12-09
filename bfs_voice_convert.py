@@ -1,4 +1,4 @@
-"""BFS Voice Pick, BFS Voice Convert, BFS Voice Join: replacing one voice in a recording by another (voice conversion).
+"""BFS Voice Pick, BFS Voice Convert, BFS Voice Join, BFS Voice Video: replacing one voice in a recording by another (voice conversion).
 
 BFS Voice Pick finds the stretches of one voice by its pitch and hands them on as a sound of their own, with
 everything else as a second sound of the same length; the two add up to the input again.
@@ -8,6 +8,9 @@ program of its own, in its own folder and Python: nothing of it is imported, cop
 
 BFS Voice Join puts the converted speech back where the old voice was, at its level, over everything that was
 left and the background.
+
+BFS Voice Video writes a copy of a video with the finished sound. The picture is copied as it is, by the ffmpeg
+program of the server: nothing of ffmpeg is imported or copied here either.
 
 Nothing here imports ComfyUI or another node pack at the top.
 """
@@ -516,7 +519,8 @@ def pick_voice(wave: torch.Tensor, rate, *, pitch_low_hz: float = 60.0, pitch_hi
 
 
 def one_sound(audio, node: str) -> tuple[torch.Tensor, float]:
-    """The sound of an AUDIO as [channels, samples] and its rate. A batch of more than one sound stops."""
+    """The sound of an AUDIO as [channels, samples] and its rate. A batch of more than one sound stops, and so does
+    what is no sound at all (no channel, or more than batch, channels and samples)."""
     wave = audio["waveform"]
     if wave.dim() == 3:
         if wave.shape[0] == 0:
@@ -526,6 +530,9 @@ def one_sound(audio, node: str) -> tuple[torch.Tensor, float]:
         wave = wave[0]
     elif wave.dim() == 1:
         wave = wave[None]
+    if wave.dim() != 2 or wave.shape[0] == 0:
+        raise ValueError(f"{node}: the audio is no sound this node can use: its waveform has the shape {list(audio['waveform'].shape)}, "
+                         "and [batch, channels, samples] with one channel or more is expected.")
     return wave, usable_rate(audio["sample_rate"], node)
 
 
@@ -573,7 +580,7 @@ CONVERT_LIMITS = {"new_voice_hz": (0.0, 1000.0), "semitones": (-24, 24), "index_
 SHIFT_TO_VOICE, SHIFT_BY_HAND = "to the new voice", "semitones"
 APPLIO_SETTING = "BFS_APPLIO_FOLDER"                # where Applio is: set on the server, never in a workflow
 APPLIO_BUILT_IN = "/workspace/vc_test/applio"       # where the node looks on Linux and macOS when nothing is set
-PYTHON_PLACES = (".venv/bin/python", ".venv/Scripts/python.exe")
+PYTHON_PLACES = (".venv/bin/python", ".venv/Scripts/python.exe", "env/python.exe")     # the last: what Applio's own Windows installer makes
 # what must not reach Applio's own Python: the pins of the image's Python, that Python itself, and whatever Applio reads
 ENV_DROPPED = ("UV_CONSTRAINT", "PIP_CONSTRAINT", "UV_OVERRIDE", "VIRTUAL_ENV", "HF_HUB_ENABLE_HF_TRANSFER", "PYTHONPATH", "PYTHONHOME", "LD_PRELOAD")
 ENV_DROPPED_START = "APPLIO_"
@@ -614,21 +621,24 @@ def _now() -> float:
 
 
 def _temp_root() -> str:
-    """ComfyUI's temp folder; the system's when ComfyUI is not there."""
+    """ComfyUI's temp folder; the system's when ComfyUI cannot be asked, and the console says so."""
     try:
         import folder_paths
         return folder_paths.get_temp_directory()
-    except Exception:
-        return tempfile.gettempdir()
+    except Exception as e:
+        root = tempfile.gettempdir()
+        print(f"[BFSNodes] Voice nodes: ComfyUI's temp folder could not be asked for ({e!r}); the work files go into '{root}'.")
+        return root
 
 
 def _free_memory() -> None:
-    """Asks ComfyUI to make room on the graphics card: Applio is a program of its own and needs some."""
+    """Asks ComfyUI to make room on the graphics card: Applio is a program of its own and needs some. When that
+    cannot be done the console says so and Applio is started all the same."""
     try:
         import comfy.model_management as mm
         mm.free_memory(MEMORY_TO_FREE, mm.get_torch_device())
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[BFSNodes] Voice Convert: ComfyUI could not be asked to free memory on the graphics card ({e!r}); Applio is started all the same.")
 
 
 # ---------------------------------------------------------------- finding Applio and the voice
@@ -693,7 +703,7 @@ def find_voice(applio_folder, voice, voice_file, index_rate) -> dict:
                          "to the folder Applio is installed in, then start ComfyUI again.")
     python = find_python(folder)
     if not python:
-        raise ValueError(f"{node}: Applio's own Python was not found in '{folder}' (looked for {' and '.join(PYTHON_PLACES)}). "
+        raise ValueError(f"{node}: Applio's own Python was not found in '{folder}' (looked for {', '.join(PYTHON_PLACES[:-1])} and {PYTHON_PLACES[-1]}). "
                          "Install Applio with its own Python first.")
     logs = os.path.join(folder, "logs")
     try:
@@ -818,15 +828,16 @@ def end_program(proc) -> None:
         pass
 
 
-def run_program(argv: list, cwd: str, env: dict, max_seconds: float, label: str, watch: tuple = ()):
+def run_program(argv: list, cwd: str, env: dict, max_seconds: float, label: str, watch: tuple = (), program: str = "Applio's Python"):
     """Runs a program (never through a shell) and waits for it -> (exit code, its last lines, seconds, which of the
     `watch` texts it printed). Every line it prints goes to the console. Cancelling the run in ComfyUI or passing
-    max_seconds ends the program; TookTooLong carries its last lines."""
+    max_seconds ends the program; TookTooLong carries its last lines. `program`: what it is called in the message
+    when it cannot be started."""
     extra = {"start_new_session": True} if os.name == "posix" else {}      # a group of its own, so that all of it can be ended
     try:
         proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **extra)
     except OSError as e:
-        raise ValueError(f"BFS {label}: Applio's Python could not be started ('{argv[0]}': {e}).") from None
+        raise ValueError(f"BFS {label}: {program} could not be started ('{argv[0]}': {e}).") from None
     lines: list[str] = []
     seen: set[str] = set()
 
@@ -866,18 +877,19 @@ def run_program(argv: list, cwd: str, env: dict, max_seconds: float, label: str,
     return proc.returncode, list(lines), _now() - start, seen
 
 
-def write_wav16(path: str, mono: torch.Tensor, rate) -> None:
-    """One channel [samples] as a 16-bit WAV. A sound above full scale is turned down first, not clipped."""
-    x = mono.detach().to("cpu", torch.float32)
+def write_wav16(path: str, wave: torch.Tensor, rate) -> None:
+    """One channel [samples], or several [channels, samples], as a 16-bit WAV. A sound above full scale is turned
+    down first, all channels alike, not clipped."""
+    x = wave.detach().to("cpu", torch.float32)
     peak = float(x.abs().max()) if x.numel() else 0.0
     if peak > 1.0:
         x = x / peak
     pcm = (x * 32767.0).round().clamp(-32767, 32767).to(torch.int16)
     with wave_file.open(path, "wb") as w:
-        w.setnchannels(1)
+        w.setnchannels(1 if pcm.dim() == 1 else pcm.shape[0])
         w.setsampwidth(2)
         w.setframerate(int(round(rate)))
-        w.writeframes(pcm.numpy().astype("<i2").tobytes())
+        w.writeframes((pcm if pcm.dim() == 1 else pcm.t().contiguous()).numpy().astype("<i2").tobytes())      # sample by sample, channel after channel
 
 
 def read_sound(path: str) -> tuple[torch.Tensor, int]:
@@ -983,6 +995,44 @@ def took_too_long(max_seconds: float, at: str, lines: list) -> ValueError:
     return ValueError(f"BFS Voice Convert: stopped after {max_seconds / 60:g} minutes (max_minutes){at}. Applio was ended. Its last lines:\n{last}")
 
 
+STOP_FROM_PIECE = 4             # the early stop is tried before this piece and before every later one: three pieces are done then
+STOP_PACE = 0.8                 # ... while few pieces are done, only when the pieces left do not fit even at this share of the fastest piece's time
+STOP_FULL_FROM_PIECE = 8        # from this piece on (seven are done) at the fastest piece's whole time
+STOP_MORE = 1.25                # the value the stop names: all pieces at the mean time of those done, times this
+
+
+def least_seconds(times: list, sizes: list, coming: list) -> float:
+    """The least the pieces still to come can take, judged by the pieces that are done. `times`: the seconds each
+    finished piece took; `sizes`: how much sound each of them was; `coming`: how much each piece to come is.
+    A piece as long as a finished one, or longer, takes at least as long as that one; a shorter one at least its share
+    of it. Of the finished pieces the one that says least counts: the first start is often the slowest."""
+    return sum(min(t * min(1.0, n / m) for t, m in zip(times, sizes)) for n in coming)
+
+
+def too_slow(max_seconds: float, count: int, times: list, need: float, left: float, pace: float) -> ValueError:
+    """The stop before the next piece is started: the pieces that are left do not fit into the time that is left
+    (`left`). `need`: what they take when each takes `pace` (STOP_PACE or 1) of what the pieces done say it takes at
+    the least (`pace` times their least_seconds). `times`: the seconds each finished piece took. The value it names
+    is an estimate, not a promise: all pieces at the mean time of the pieces done, and STOP_MORE times that."""
+    done, rest = len(times), count - len(times)
+    at = f"even at {pace:.0%} of" if pace < 1 else "at"
+    whole = math.ceil(sum(times) / done * count / 60)                     # minutes for all pieces at the pace so far
+    wanted, most = math.ceil(sum(times) / done * count * STOP_MORE / 60), CONVERT_LIMITS["max_minutes"][1]
+    minutes = lambda n: f"{n:g} minute{'' if n == 1 else 's'}"
+    about = f"At the pace so far all {count} pieces take about {minutes(whole)}"
+    guess = "This is an estimate from the pieces done: pieces longer than those take longer."
+    if wanted <= most:
+        advice = f"{about}. Set max_minutes to {wanted} or more ({STOP_MORE - 1:.0%} above that) and queue again. {guess}"
+    elif whole <= most:
+        advice = f"{about}. Set max_minutes to {most}, the most it can be set to, and queue again: that leaves less than {STOP_MORE - 1:.0%} to spare. {guess}"
+    else:
+        advice = f"{about}, more than max_minutes can be set to ({most}): convert a shorter recording."
+    return ValueError(f"BFS Voice Convert: stopped before piece {done + 1} of {count}, because by the pieces done the time is not enough: the {done} "
+                      f"pieces done took {sum(times):.0f} s, the {rest} that {'is' if rest == 1 else 'are'} left {'takes' if rest == 1 else 'take'} "
+                      f"{need / 60:.1f} minutes {at} the time of the fastest of them, and {left / 60:.1f} of the "
+                      f"{minutes(max_seconds / 60)} (max_minutes) are left. The pieces converted so far are not kept. {advice}")
+
+
 def run_piece(x: torch.Tensor, rate, found: dict, work: str, k: int, pieces: list[tuple[int, int]], whole_rate, *, shift: int,
               index_rate: float, protect: float, seconds_left: float, max_seconds: float):
     """One run of Applio's command line for piece k: x is what it is handed (the piece with the sound around it), one
@@ -1032,7 +1082,11 @@ def convert_voice(wave: torch.Tensor, rate, found: dict, *, shift: int, index_ra
 
     A sound of up to PIECE_MAX_S goes to Applio whole. A longer one is cut (plan_pieces), and every piece is converted
     in a run of its own and put back at its own place: Applio cuts a long sound by itself, and what follows such a cut
-    can come back early. One scale, one shift and one clock (max_seconds) for all pieces."""
+    can come back early. One scale, one shift and one clock (max_seconds) for all pieces. After the first piece the
+    console says what all pieces take at that pace; from piece STOP_FROM_PIECE on no piece is started when the pieces
+    that are left do not fit into the time that is left, each counted at the time of the fastest piece so far, and
+    before piece STOP_FULL_FROM_PIECE at only STOP_PACE of it (least_seconds, too_slow). That is a judgement from the
+    pieces done, not a certainty: pieces to come that are faster than every piece so far would have fitted."""
     x = wave.detach().to("cpu", torch.float32)
     x = x.flatten(0, -2).mean(0) if x.dim() > 1 else x
     pieces = plan_pieces(x, rate)                                # on the sound as given: the node plans on the same for its report
@@ -1042,18 +1096,31 @@ def convert_voice(wave: torch.Tensor, rate, found: dict, *, shift: int, index_ra
     root = _temp_root()
     os.makedirs(root, exist_ok=True)
     work = tempfile.mkdtemp(prefix="bfs_voice_convert_", dir=root)      # a folder of its own: nothing of an earlier run is in it
-    start, out, rate_out, lines = _now(), None, 0, []
+    spans = [handed(piece, x.numel(), rate) for piece in pieces]
+    sizes = [end - first for first, end in spans]                # what Applio is handed for each piece
+    start, out, rate_out, lines, times = _now(), None, 0, [], []
     try:
         for k, piece in enumerate(pieces):
             _check_interrupt()                                   # a cancel between two pieces starts nothing new
             left = max_seconds - (_now() - start)
             if left <= 0:
                 raise took_too_long(max_seconds, f", at piece {k + 1} of {len(pieces)}", lines)
+            if k >= STOP_FROM_PIECE - 1:                         # three pieces done: the first start and one more say too little
+                pace = STOP_PACE if k < STOP_FULL_FROM_PIECE - 1 else 1.0     # few pieces done: only what is clearly too slow
+                need = pace * least_seconds(times, sizes[:k], sizes[k:])
+                if need > left:
+                    raise too_slow(max_seconds, len(pieces), times, need, left, pace)
             if len(pieces) > 1:
                 print(f"[BFSNodes] Voice Convert: piece {k + 1} of {len(pieces)} ({stamp(piece[0] / rate)}-{stamp(piece[1] / rate)})")
-            first, end = handed(piece, x.numel(), rate)
+            first, end = spans[k]
+            began = _now()
             sound, rate_k, lines = run_piece(x[first:end], rate, found, work, k, pieces, rate, shift=shift, index_rate=index_rate,
                                              protect=protect, seconds_left=left, max_seconds=max_seconds)
+            times.append(_now() - began)
+            if k == 0 and len(pieces) > 1:
+                minutes = math.ceil(times[0] * len(pieces) / 60)
+                print(f"[BFSNodes] Voice Convert: the first piece took {times[0]:.0f} s. At that pace all {len(pieces)} pieces take about "
+                      f"{minutes} minute{'' if minutes == 1 else 's'}; max_minutes is {max_seconds / 60:g}.")
             if out is None:
                 rate_out, out = rate_k, torch.zeros(int(round(x.numel() * rate_k / rate)))
             elif rate_k != rate_out:
@@ -1207,6 +1274,8 @@ JOIN_LIMITS = {"voice_gain_db": (-12.0, 12.0), "background_gain_db": (-60.0, 6.0
 LEVEL_GAIN_MAX_DB = 20.0        # the new voice is brought to the old one's level by at most this much
 FIT_SLACK_S = 0.1               # a sound may be this much off the voice track's length; more is another sound
 FULL_SCALE = 1.0
+REST_HOLDS_VOICE_DB = -6.0      # rest this loud against the picked voice, where that voice was picked: it is not what this pick left
+LEVEL_BLOCK = 1 << 20           # samples looked at at once when a level is worked out over a whole sound
 
 
 def plain(wave: torch.Tensor, what: str) -> torch.Tensor:
@@ -1230,12 +1299,29 @@ def onto(wave: torch.Tensor, rate: float, to_rate: float, samples: int, what: st
     return wave[..., :samples] if n >= samples else torch.nn.functional.pad(wave, (0, samples - n))
 
 
+def level_where_picked(rest: torch.Tensor, mask: torch.Tensor) -> float:
+    """How loud `rest` [channels, samples] is where the mask [samples] is 1, over all its channels; 0.0 when the mask
+    is 1 nowhere. BFS Voice Pick's own rest is exactly silent there. Worked out block by block, so that a long sound
+    needs no memory for it."""
+    total, count = 0.0, 0
+    for a in range(0, mask.numel(), LEVEL_BLOCK):
+        core = mask[a:a + LEVEL_BLOCK] == 1.0
+        n = int(core.sum())
+        if n:
+            total += float(rest[:, a:a + LEVEL_BLOCK][:, core].double().pow(2).sum())
+            count += n * rest.shape[0]
+    return math.sqrt(total / count) if count else 0.0
+
+
 def join_voice(converted: torch.Tensor, rate, pick, rest: torch.Tensor, rest_rate, background=None, background_rate=None, *,
                voice_gain_db: float = 0.0, background_gain_db: float = 0.0) -> tuple[torch.Tensor, str]:
     """The finished sound [channels, samples] at rest's rate, and a report: rest, plus the background, plus the
     converted voice where the voice was picked, at the level of the voice it replaces.
 
-    Outside the picked stretches nothing of `converted` comes through, whatever is in it. No input is changed."""
+    Outside the picked stretches nothing of `converted` comes through, whatever is in it. No input is changed.
+    A `rest` that is about as loud as the picked voice where that voice was picked (another sound was connected, or
+    rest was changed a great deal) stops; one that is merely not silent there is named in the report. A wrong sound
+    that is silent where the voice was picked cannot be told from the right one."""
     node = "BFS Voice Join"
     for name, value in (("voice_gain_db", voice_gain_db), ("background_gain_db", background_gain_db)):
         problem = in_range(name, value, JOIN_LIMITS, node)
@@ -1250,6 +1336,23 @@ def join_voice(converted: torch.Tensor, rate, pick, rest: torch.Tensor, rest_rat
     if float(pick["sample_rate"]) != rest_rate or mask.shape[-1] != samples:
         raise ValueError(f"{node}: pick and rest are not from the same BFS Voice Pick ({mask.shape[-1]} samples at {float(pick['sample_rate']):g} Hz "
                          f"and {samples} samples at {rest_rate:g} Hz).")
+    mask = mask.detach().to("cpu", torch.float32)
+    on = mask > 0.5
+    picked = bool(on.any()) and pick["level"] > 0
+    rest_note = ""
+    if picked:
+        inside = level_where_picked(base, mask)                  # BFS Voice Pick's rest is exactly 0 there
+        against = 20.0 * math.log10(inside / float(pick["level"])) if inside > 0 else -math.inf
+        if against >= REST_HOLDS_VOICE_DB:
+            how = "louder than" if against > 0.5 else "as loud as" if against >= -0.5 else f"only {-against:.0f} dB quieter than"
+            raise ValueError(f"{node}: where the voice was picked, rest is {how} that voice, and BFS Voice Pick's rest is silent there. "
+                             "So rest is another sound, or it was changed a great deal after BFS Voice Pick. Connect the rest output of the "
+                             "BFS Voice Pick that pick comes from, not its voice output and not the vocals of the separation node; "
+                             "music or another sound to lay under the result goes into background, not into rest.")
+        if inside > SILENT:
+            rest_note = (f"rest is not silent where the voice was picked ({-against:.0f} dB quieter than that voice); BFS Voice Pick's rest is "
+                         "silent there. If rest was changed after BFS Voice Pick, what the change left is now under the new voice; "
+                         "if it is another sound, connect BFS Voice Pick's rest.")
     out = base
     if background is not None:
         back = onto(plain(background, "background"), usable_rate(background_rate, node), rest_rate, samples, "background")
@@ -1257,10 +1360,8 @@ def join_voice(converted: torch.Tensor, rate, pick, rest: torch.Tensor, rest_rat
         if out.shape[0] not in (1, channels) or back.shape[0] not in (1, channels):
             raise ValueError(f"{node}: rest has {out.shape[0]} channels and background {back.shape[0]}; they do not go together.")
         out = out.expand(channels, -1) + back.expand(channels, -1) * (10.0 ** (background_gain_db / 20.0))
-    mask = mask.detach().to("cpu", torch.float32)
-    on = mask > 0.5
     notes = []
-    if not bool(on.any()) or not pick["level"] > 0:
+    if not picked:
         notes.append("Nothing was picked: the sound is rest and background, without a new voice.")
     else:
         new = onto(plain(converted, "converted"), usable_rate(rate, node), rest_rate, samples, "converted").mean(0)
@@ -1273,6 +1374,8 @@ def join_voice(converted: torch.Tensor, rate, pick, rest: torch.Tensor, rest_rat
         notes.append(f"The new voice was turned {'up' if gain_db >= 0 else 'down'} by {abs(gain_db):.1f} dB to the level of the voice it replaces"
                      + (f" (limited to {LEVEL_GAIN_MAX_DB:g} dB: it came back much {'quieter' if gain_db > 0 else 'louder'} than that)" if limited else "")
                      + (f", then {'up' if voice_gain_db > 0 else 'down'} by {abs(voice_gain_db):g} dB (voice_gain_db)." if voice_gain_db else "."))
+        if rest_note:
+            notes.append(rest_note)
         out = out + new * mask * (10.0 ** ((gain_db + voice_gain_db) / 20.0))     # the mask again: nothing of the converter outside it
     out = out.clone() if out is base else out.contiguous()
     peak = float(out.abs().max()) if out.numel() else 0.0
@@ -1303,7 +1406,7 @@ class BFSVoiceJoin:
     RETURN_NAMES = ("audio", "report")
     OUTPUT_TOOLTIPS = (
         "The finished sound: rest's length and rate. Outside the picked stretches it is the original sound.",
-        "By how much the new voice was turned up or down, and whether the whole was turned down to stay under full scale.",
+        "By how much the new voice was turned up or down, whether the whole was turned down to stay under full scale, and whether rest held sound where the voice was picked.",
     )
     FUNCTION = "join"
     CATEGORY = "BFS/voice"
@@ -1321,5 +1424,321 @@ class BFSVoiceJoin:
         return ({**rest, "waveform": out[None], "sample_rate": rest["sample_rate"]}, report)
 
 
-NODE_CLASS_MAPPINGS = {"BFSVoicePick": BFSVoicePick, "BFSVoiceConvert": BFSVoiceConvert, "BFSVoiceJoin": BFSVoiceJoin}
-NODE_DISPLAY_NAME_MAPPINGS = {"BFSVoicePick": "BFS Voice Pick", "BFSVoiceConvert": "BFS Voice Convert", "BFSVoiceJoin": "BFS Voice Join"}
+# ================================================================ BFS Voice Video
+
+VIDEO_CODECS = {".mp4": "aac", ".mov": "aac", ".m4v": "aac", ".mkv": "aac", ".webm": "libopus"}     # the sound's codec, by the video's ending
+VIDEO_KINDS = {".mp4": "mov", ".mov": "mov", ".m4v": "mov", ".mkv": "matroska", ".webm": "matroska"}  # what a file with that ending is inside: it is read as that, never as what it holds
+SOUND_ENDINGS = (".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wma")     # BFS Voice Files hands these on as well: no picture, nothing to write
+FASTSTART = (".mp4", ".mov", ".m4v")
+SOUND_BITRATE = "256k"
+VIDEO_SLACK_S = 1.0             # the new sound and the video's own may differ in length by this much
+VIDEO_LIMIT_S = 30 * 60.0       # writing the video is stopped after this
+VIDEOS_LISTED = 20              # videos of the folder named in the message when the one asked for is not there
+NEW_VOICE = "_new_voice"
+
+
+def _comfy_folders() -> tuple[str, str]:
+    """(input, output) folders of this ComfyUI."""
+    import folder_paths
+    return folder_paths.get_input_directory(), folder_paths.get_output_directory()
+
+
+def say(text: str) -> None:
+    """A line for the console. A console that cannot show a letter of it (of a file name, mostly) gets that letter
+    written out (\\xe9): a line for the console never stops a run."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        print(text.encode("ascii", "backslashreplace").decode("ascii"))
+
+
+def _ffmpeg() -> str:
+    """The ffmpeg program of the server: the first one in the folders of its PATH, else the one of the imageio-ffmpeg
+    package when that is installed; '' when there is none. Nothing of a workflow has a say in it.
+
+    Only folders named in PATH by their full path are looked in: never the folder ComfyUI happens to have been
+    started in. On Windows only a program file counts (ffmpeg.exe): a batch file (ffmpeg.bat, ffmpeg.cmd) would be
+    run through cmd.exe, and cmd.exe reads signs like & in a folder name as commands. What the package names counts
+    only as the full path of a file that is there: a bare or relative name would be looked up in the current folder."""
+    windows = os.name == "nt"
+    for folder in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        folder = folder.strip('"') if windows else folder        # Windows takes an entry in quotes
+        path = os.path.join(folder, "ffmpeg.exe" if windows else "ffmpeg")
+        if os.path.isabs(folder) and os.path.isfile(path) and (windows or os.access(path, os.X_OK)):
+            return path
+    try:
+        import imageio_ffmpeg
+        found = imageio_ffmpeg.get_ffmpeg_exe() or ""
+    except Exception:
+        return ""
+    return found if os.path.isabs(found) and os.path.isfile(found) and (not windows or found.lower().endswith(".exe")) else ""
+
+
+def file_name(name: str, windows=None) -> bool:
+    """A file name and nothing more: no folder in it, nothing that leads elsewhere. On Windows a backslash and a
+    colon lead elsewhere too (a folder, a drive, a second stream of a file); on Linux and macOS both are signs of a
+    name like any other, and a recording may have them. `windows`: None for the system this runs on."""
+    windows = os.name == "nt" if windows is None else windows
+    return bool(name) and name not in (".", "..") and not any(c in name for c in ("/\\:" if windows else "/"))
+
+
+def in_folder(text, base: str) -> str:
+    """A name is looked up inside `base`; a full path, or one that starts with ~ (the home folder), is used as it is.
+    Always a full path; '' for nothing typed."""
+    p = os.path.expanduser(typed(text))
+    return os.path.abspath(p if os.path.isabs(p) else os.path.join(base, p)) if p else ""
+
+
+def stretch(seen: tuple, packet) -> tuple:
+    """(the first time stamp, the end of the last packet) of a track so far, with this packet counted in; in the
+    track's own count of time. A packet without a time stamp changes nothing."""
+    if packet.pts is None:
+        return seen
+    first, end = seen
+    stop = packet.pts + (packet.duration or 0)
+    return (packet.pts if first is None else min(first, packet.pts), stop if end is None else max(end, stop))
+
+
+def video_times(path: str, read_as: str) -> dict:
+    """What a video file says about itself: {"picture": it has one, "sound": it has a sound track, "file_start",
+    "sound_start" (seconds; when the first sample of its sound track plays; None without a sound track), "seconds"
+    (of its sound track; of the file when it has no sound track; None: not known), "left_out": (sound tracks after
+    the first, subtitle tracks)}. `read_as`: what the file is inside ('mov' or 'matroska'); it is opened as that and
+    as nothing else, so that what a file holds never chooses how it is read. The file is only read.
+
+    "seconds" of a sound track is the track's own length, never the file's: a sound track that starts late, or ends
+    before the picture does, is shorter than the file. In an mp4 or mov the track states its length and is believed.
+    In an mkv or webm no track states one (a length found there is the file's, or a guess from the file's size), so
+    the track is measured: from its first packet to the end of its last, by reading the packets without decoding
+    them. A video without a sound track is measured by its picture in the same way."""
+    import av
+    with av.open(path, format=read_as) as container:
+        pictures, sounds = list(container.streams.video), list(container.streams.audio)
+        whole = container.duration / 1_000_000 if container.duration else None
+        file_start = container.start_time / 1_000_000 if container.start_time is not None else 0.0
+        measured = lambda seen, track: float((seen[1] - seen[0]) * track.time_base) if seen[0] is not None and seen[1] > seen[0] else None
+        stated = read_as == "mov"                                # only there does a track, or the file, state a length of its own
+        sound_start = seconds = None
+        if sounds:
+            track = sounds[0]
+            seconds = float(track.duration * track.time_base) if stated and track.duration else None
+            seen, looked = (None, None), False
+            for packet in container.demux(track):
+                seen = stretch(seen, packet)
+                if not looked:
+                    for frame in packet.decode():                # the first sample as a decoder hands it on: after what the
+                        looked = True                            # codec puts before the sound, which the track's own start counts in
+                        if frame.pts is not None:
+                            sound_start = float(frame.pts * frame.time_base)
+                        break
+                if looked and seconds is not None:               # the track states its length: nothing more is read
+                    break
+            if seconds is None:
+                seconds = measured(seen, track)
+            if sound_start is None:
+                sound_start = float(track.start_time * track.time_base) if track.start_time is not None else file_start
+        else:
+            seconds = whole if stated else None
+            if seconds is None and pictures:
+                seen = (None, None)
+                for packet in container.demux(pictures[0]):
+                    seen = stretch(seen, packet)
+                seconds = measured(seen, pictures[0]) or whole
+        return {"picture": bool(pictures), "sound": bool(sounds), "file_start": file_start, "sound_start": sound_start, "seconds": seconds,
+                "left_out": (max(0, len(sounds) - 1), len(container.streams.subtitles))}
+
+
+def remux_command(ffmpeg: str, video: str, sound: str, out: str, *, read_as: str, offset: float = 0.0) -> list[str]:
+    """The ffmpeg call that writes `out`: every picture of `video` copied as it is (not encoded again), `sound` (a
+    WAV) as its only sound track. `read_as`: what `video` is inside ('mov' or 'matroska'); ffmpeg is told, so that
+    what a file holds never chooses how it is read. `offset`: seconds after the start of the file at which the sound
+    begins (a video whose own sound track starts late). -n: a file that is there is never written over."""
+    ending = os.path.splitext(out)[1].lower()
+    argv = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-f", read_as, "-i", video]
+    if offset > 0:
+        argv += ["-itsoffset", f"{offset:.6f}"]
+    argv += ["-f", "wav", "-i", sound, "-map", "0:v", "-map", "1:a:0", "-c:v", "copy", "-copyinkf", "-c:a", VIDEO_CODECS[ending], "-b:a", SOUND_BITRATE,
+             "-map_metadata", "0"]
+    if ending in FASTSTART:
+        argv += ["-movflags", "+faststart"]
+    return argv + [out]
+
+
+def claim_name(folder: str, stem: str, ending: str) -> str:
+    """Takes a name in `folder` that nothing has: STEM_new_voice.mp4, then STEM_new_voice_2.mp4, and so on. The name
+    is taken by making an empty file under it, so that two runs at once never get the same one."""
+    n = 0
+    while True:
+        n += 1
+        path = os.path.join(folder, f"{stem}{NEW_VOICE}{'' if n == 1 else f'_{n}'}{ending}")
+        if os.path.lexists(path):
+            continue
+        try:
+            with open(path, "xb"):
+                return path
+        except FileExistsError:                                  # taken between the look and the making: the next one
+            continue
+
+
+def write_video(wave: torch.Tensor, rate, video: str, out_folder: str) -> str:
+    """Writes a copy of `video` into `out_folder` with the sound [channels, samples] as its sound track and hands back
+    its path. The picture is copied, the source file is only read, and a file that is there is never written over."""
+    node = "BFS Voice Video"
+    video, out_folder = os.path.abspath(video), os.path.abspath(out_folder)      # full paths: ffmpeg reads neither as an option nor as an address
+    name = os.path.basename(video)
+    stem, ending = os.path.splitext(name)
+    ending = ending.lower()
+    x = wave.detach().to("cpu", torch.float32)
+    x = x[None] if x.dim() == 1 else x.flatten(0, -2) if x.dim() > 2 else x
+    if not x.shape[-1]:
+        raise ValueError(f"{node}: the sound is empty.")
+    if not bool(torch.isfinite(x).all()):
+        raise ValueError(f"{node}: the sound holds values that are not numbers (a broken file or a failed conversion).")
+    if x.shape[0] > 2:
+        x = x.mean(0, keepdim=True)
+    read_as = VIDEO_KINDS[ending]
+    try:
+        times = video_times(video, read_as)
+    except Exception as e:
+        raise ValueError(f"{node}: '{name}' could not be read as a video ({e}). A file is read as what its ending says: "
+                         "if it is another kind of file, give it the ending of what it is.") from None
+    if not times["picture"]:
+        raise ValueError(f"{node}: '{name}' holds no picture. This node puts a new sound under the picture of a video.")
+    seconds = x.shape[-1] / rate
+    its = "the video's sound" if times["sound"] else "the video"
+    if not times["seconds"]:
+        raise ValueError(f"{node}: how long {its} is could not be read from '{name}', so the node cannot tell whether the sound is this "
+                         "video's. Nothing was written.")
+    if abs(seconds - times["seconds"]) > VIDEO_SLACK_S:
+        raise ValueError(f"{node}: the sound is {seconds:.1f} s long and {its} {times['seconds']:.1f} s. It is not this video's sound.")
+    offset = (times["sound_start"] - times["file_start"]) if times["sound"] else 0.0
+    if offset < 0:                                               # cannot begin before the file does: that much goes from the start
+        x, offset = x[:, int(round(-offset * rate)):], 0.0
+    ffmpeg = _ffmpeg()
+    if not ffmpeg:
+        raise ValueError(f"{node}: no ffmpeg was found on this server (looked in the folders of its PATH for the program ffmpeg, on Windows "
+                         "ffmpeg.exe, and for the imageio-ffmpeg package). Install ffmpeg.")
+    try:
+        os.makedirs(out_folder, exist_ok=True)
+    except OSError as e:
+        raise ValueError(f"{node}: the output folder '{out_folder}' could not be made ({e}).") from None
+    part = os.path.join(out_folder, f".bfs_voice_video_{os.urandom(8).hex()}{ending}")     # ffmpeg makes it; renamed when whole:
+    if os.path.lexists(part):                                                              # a half-written file never has the final name
+        raise ValueError(f"{node}: a file with the name drawn for the unfinished video is already there ('{part}'). It was not touched "
+                         "and nothing was written. Queue again.")
+    root = _temp_root()
+    os.makedirs(root, exist_ok=True)
+    work = tempfile.mkdtemp(prefix="bfs_voice_video_", dir=root)
+    try:
+        sound = os.path.join(work, "new.wav")
+        peak = float(x.abs().max()) if x.numel() else 0.0
+        if peak > FULL_SCALE:                                    # write_wav16 turns it down; here it is said
+            say(f"[BFSNodes] Voice Video: the sound goes above full scale: the whole of it is turned down by "
+                f"{20.0 * math.log10(peak / FULL_SCALE):.1f} dB, all channels alike.")
+        write_wav16(sound, x, rate)
+        try:
+            code, lines, took, _ = run_program(remux_command(ffmpeg, video, sound, part, read_as=read_as, offset=offset), work,
+                                               dict(os.environ), VIDEO_LIMIT_S, "Voice Video", program="ffmpeg")
+        except TookTooLong as e:
+            last = "\n".join(e.lines) or "(it printed nothing)"
+            raise ValueError(f"{node}: stopped after {VIDEO_LIMIT_S / 60:g} minutes. ffmpeg was ended. Its last lines:\n{last}") from None
+        last = "\n".join(lines) or "(it printed nothing)"
+        whole = False
+        if code == 0 and os.path.isfile(part) and os.path.getsize(part):
+            try:
+                written = video_times(part, read_as)
+                whole = written["picture"] and written["sound"]
+            except Exception:
+                whole = False
+        if not whole:
+            raise ValueError(f"{node}: ffmpeg wrote no video (it ended with code {code}). Its last lines:\n{last}")
+        final = claim_name(out_folder, stem, ending)
+        try:
+            os.replace(part, final)                              # over the empty file that holds the name
+        except OSError as e:
+            try:
+                os.remove(final)                                 # the empty file that held the name
+            except OSError:
+                pass
+            raise ValueError(f"{node}: the new video could not be given its name ('{final}': {e}).") from None
+        left = [f"{n} {what}{'s' if n != 1 else ''}" for n, what in zip(times["left_out"], ("other sound track", "subtitle track")) if n]
+        say(f"[BFSNodes] Voice Video: wrote {final} ({seconds:.1f} s of sound, picture copied, {took:.1f} s)"
+            + (f"; not copied: {' and '.join(left)}" if left else ""))
+        return final
+    finally:
+        try:
+            if os.path.lexists(part):
+                os.remove(part)
+        except OSError as e:                                     # held open by another program, say: the error or the cancel that is
+            say(f"[BFSNodes] Voice Video: the unfinished file '{part}' could not be removed ({e}). Delete it by hand.")   # on its way stays the one that is seen
+        shutil.rmtree(work, ignore_errors=True)
+
+
+class BFSVoiceVideo:
+    """Writes a copy of a video with a new sound. The picture is copied as it is."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "audio": ("AUDIO", {"tooltip": "The new sound for the video, for example BFS Voice Join's audio."}),
+            "folder": ("STRING", {"default": "voice_in", "tooltip": "The folder the video is in. A name is looked up inside ComfyUI's input folder; a full path, or one that starts with ~ (the home folder), is used as it is. The same folder as in BFS Voice Files."}),
+            "name": ("STRING", {"default": "", "tooltip": "The video's file name in that folder. Connect BFS Voice Files' name. A sound file handed on by BFS Voice Files is passed by: nothing is written for it."}),
+            "output_folder": ("STRING", {"default": "voice_convert", "tooltip": "Where the new video is written, as NAME_new_voice with the video's ending. A name is created inside ComfyUI's output folder; a full path, or one that starts with ~ (the home folder), is used as it is. A file that is already there is never replaced: the new one gets a number."}),
+        }}
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("video_path",)
+    OUTPUT_TOOLTIPS = ("The path of the video that was written; empty when the name was a sound file's.",)
+    OUTPUT_NODE = True
+    FUNCTION = "write"
+    CATEGORY = "BFS/voice"
+    DESCRIPTION = ("Writes a copy of a video with a new sound, for example BFS Voice Join's. The picture is copied as it is, not encoded again; "
+                   "the video file itself is only read.")
+
+    def write(self, audio, folder, name, output_folder):
+        node = "BFS Voice Video"
+        wave, rate = one_sound(audio, node)
+        input_dir, output_dir = _comfy_folders()
+        source = in_folder(one(folder), input_dir)
+        name = typed(one(name))
+        out_folder = in_folder(one(output_folder), output_dir)
+        if not name:
+            raise ValueError(f"{node}: name is empty. Connect BFS Voice Files' name, or type the video's file name.")
+        if not file_name(name):
+            raise ValueError(f"{node}: name ('{name}') must be a plain file name, without a folder" + (" and without a colon" if os.name == "nt" else "")
+                             + "; the folder goes into folder.")
+        ending = os.path.splitext(name)[1].lower()
+        if ending in SOUND_ENDINGS:                              # BFS Voice Files reads sound files too: the run goes on for the videos
+            say(f"[BFSNodes] Voice Video: '{name}' is a sound file: there is no picture to put the new sound under. Nothing was written.")
+            return {"ui": {"images": [], "animated": (False,)}, "result": ("",)}
+        if ending not in VIDEO_CODECS:
+            raise ValueError(f"{node}: '{name}' is not a video this node can write (it writes {', '.join(e[1:] for e in VIDEO_CODECS)}).")
+        if not source or not os.path.isdir(source):
+            raise ValueError(f"{node}: the folder '{source or one(folder)}' does not exist.")
+        if not out_folder:
+            raise ValueError(f"{node}: output_folder is empty.")
+        if os.path.normcase(os.path.realpath(out_folder)) == os.path.normcase(os.path.realpath(source)):
+            raise ValueError(f"{node}: output_folder is the folder the video is in ('{source}'). The new video would be read as one more "
+                             "recording the next time. Choose another folder.")
+        video = os.path.join(source, name)
+        if not os.path.isfile(video):
+            there = sorted(n for n in os.listdir(source) if os.path.splitext(n)[1].lower() in VIDEO_CODECS and os.path.isfile(os.path.join(source, n)))
+            more = f" and {len(there) - VIDEOS_LISTED} more" if len(there) > VIDEOS_LISTED else ""
+            raise ValueError(f"{node}: '{name}' is not in '{source}'. There: {', '.join(there[:VIDEOS_LISTED]) or 'no video'}{more}.")
+        final = write_video(wave, rate, video, out_folder)
+        shown = []
+        try:
+            inside = os.path.commonpath([os.path.abspath(output_dir), os.path.abspath(final)]) == os.path.abspath(output_dir)
+        except ValueError:                                       # another drive
+            inside = False
+        if inside:                                               # ComfyUI can show only what is in its output folder
+            sub = os.path.relpath(os.path.dirname(final), os.path.abspath(output_dir))
+            shown = [{"filename": os.path.basename(final), "subfolder": "" if sub == "." else sub.replace(os.sep, "/"), "type": "output"}]
+        # ComfyUI joins the answers of a node that ran once per list item key by key, by the keys of the first one:
+        # every answer has the same two keys, whatever it shows
+        return {"ui": {"images": shown, "animated": (bool(shown),)}, "result": (final,)}
+
+
+NODE_CLASS_MAPPINGS = {"BFSVoicePick": BFSVoicePick, "BFSVoiceConvert": BFSVoiceConvert, "BFSVoiceJoin": BFSVoiceJoin, "BFSVoiceVideo": BFSVoiceVideo}
+NODE_DISPLAY_NAME_MAPPINGS = {"BFSVoicePick": "BFS Voice Pick", "BFSVoiceConvert": "BFS Voice Convert", "BFSVoiceJoin": "BFS Voice Join",
+                              "BFSVoiceVideo": "BFS Voice Video"}

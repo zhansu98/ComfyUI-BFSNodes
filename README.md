@@ -363,7 +363,8 @@ Connect also BFS Voice Pick's `rest` and `pick` to BFS Voice Join, and the sampl
   there. BFS Voice Convert runs Applio's command line as a separate program. It looks for Applio in the folder
   set by the environment variable `BFS_APPLIO_FOLDER` (on Linux and macOS, when that is not set, in
   `/workspace/vc_test/applio`), never in a folder named in the workflow. There it looks for `core.py`, Applio's
-  Python (`.venv/bin/python` or `.venv/Scripts/python.exe`), the voice file `logs/NAME/NAME_..e_..s.pth`, its index `logs/NAME/NAME.index`, and (to find the new voice's pitch by itself)
+  Python (`.venv/bin/python`, or on Windows `.venv/Scripts/python.exe` or `env/python.exe`), the voice file
+  `logs/NAME/NAME_..e_..s.pth`, its index `logs/NAME/NAME.index`, and (to find the new voice's pitch by itself)
   `logs/NAME/f0_voiced`. It was written against Applio at commit `804d930`.
 - Applio converts without the index, and without an error, when it cannot find or read it. The node stops in
   those cases instead, and its report names the voice file and the index it used.
@@ -377,3 +378,32 @@ Connect also BFS Voice Pick's `rest` and `pick` to BFS Voice Join, and the sampl
 See [`web/js/docs/BFSVoicePick.md`](web/js/docs/BFSVoicePick.md),
 [`web/js/docs/BFSVoiceConvert.md`](web/js/docs/BFSVoiceConvert.md) and
 [`web/js/docs/BFSVoiceJoin.md`](web/js/docs/BFSVoiceJoin.md).
+
+### BFS Voice Video (1.133.0)
+
+**BFS Voice Video** writes a copy of a video with a new sound, for example BFS Voice Join's. The picture is copied
+as it is, not encoded again; the video file itself is only read. With it the three nodes above replace a voice in
+a video from the file to the file:
+
+```text
+BFS Voice Files (audio) -> the nodes above -> BFS Voice Join (audio) -> BFS Voice Video (audio)
+BFS Voice Files (name)  ----------------------------------------------> BFS Voice Video (name)
+```
+
+- Set the same `folder` in BFS Voice Files and in BFS Voice Video. The new video is written into ComfyUI's output
+  folder, as `voice_convert/NAME_new_voice` with the video's ending in small letters. A file that is already
+  there is never replaced.
+- It runs the ffmpeg of the machine ComfyUI runs on (the one on its PATH, else the one of the `imageio-ffmpeg`
+  package when that is installed); nothing in a workflow chooses the program. ffmpeg is not part of this pack.
+- The new sound is the video's only sound track: other sound tracks and subtitles are not copied. Sound and
+  picture stay together, also when the video's own sound track starts later than its picture. Where that sound
+  track has time missing inside it, the new sound comes early from there on.
+
+Also new in 1.133.0: BFS Voice Join stops when `rest` holds sound about as loud as the picked voice where that
+voice was picked (the vocals of the separation node connected by mistake, for example); BFS Voice Pick's own
+`rest` is silent there. BFS Voice Convert says after the first piece of a long sound how long all of it will
+take; from the fourth piece on it stops early when, judged by the pieces done, `max_minutes` is not enough, and
+names an estimate of the value to set, when one can be set. It finds Applio's Python also in `env/python.exe`,
+where Applio's own Windows installer puts it.
+
+See [`web/js/docs/BFSVoiceVideo.md`](web/js/docs/BFSVoiceVideo.md).

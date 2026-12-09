@@ -577,8 +577,8 @@ class PickNodeTest(unittest.TestCase):
         names = imported(outside_functions(tree.body))
         self.assertLessEqual(names - {"numpy", "torch", "__future__"}, set(sys.stdlib_module_names))
         self.assertIn("torch", names)
-        inside = imported(ast.walk(tree)) - names                # and inside functions only what ComfyUI brings along
-        self.assertLessEqual(inside - {"av", "torchaudio", "comfy", "folder_paths"}, set(sys.stdlib_module_names))
+        inside = imported(ast.walk(tree)) - names                # and inside functions only what ComfyUI brings along,
+        self.assertLessEqual(inside - {"av", "torchaudio", "comfy", "folder_paths", "imageio_ffmpeg"}, set(sys.stdlib_module_names))    # and the one package that is asked for only when it is installed (VideoTest pins where and how)
 
     def test_it_loads_and_picks_without_comfyui_and_without_pyav(self):
         blocked = ("av", "folder_paths", "comfy", "comfy.utils", "comfy.model_management", "librosa", "soundfile", "scipy")
@@ -865,8 +865,8 @@ def message(test, call, *args, **kwargs):
 
 
 def tone_with_clicks(seconds, sr=SR, times=(), hz=220.0, level=0.2):
-    """A tone without any pause, with a click (one sample at 0.8) at each of `times` (seconds). The time is float32, as
-    in the planner's model: the quietest 10 ms of the tone then fall anywhere, not always on the first of a pattern."""
+    """A tone without any pause, with a click (one sample at 0.8) at each of `times` (seconds). The time is float32:
+    the quietest 10 ms of the tone then fall anywhere, not always on the first of a pattern."""
     t = torch.arange(int(round(seconds * sr))) / sr
     x = (level * torch.sin(2 * math.pi * hz * t)).float()
     for s in times:
@@ -924,14 +924,21 @@ class StandInTest(WithApplio):
 
 
 class FindTest(unittest.TestCase):
-    def test_the_python_of_the_install_is_found_in_both_places(self):
+    def test_the_python_of_the_install_is_found_in_its_three_places(self):
         a = Applio(self)
         self.assertEqual(V.find_python(a.folder), os.path.join(a.folder, ".venv", "bin", "python"))
         b = Applio(self, python=False)
         self.assertEqual(V.find_python(b.folder), "")
+        os.makedirs(os.path.join(b.folder, "env"))
+        open(os.path.join(b.folder, "env", "python.exe"), "w").close()                 # what Applio's own Windows installer makes
+        self.assertEqual(V.find_python(b.folder), os.path.join(b.folder, "env", "python.exe"))
+        self.assertEqual(V.find_voice(b.folder, "", "", 0.5)["python"], os.path.join(b.folder, "env", "python.exe"))
         os.makedirs(os.path.join(b.folder, ".venv", "Scripts"))
         open(os.path.join(b.folder, ".venv", "Scripts", "python.exe"), "w").close()
-        self.assertEqual(V.find_python(b.folder), os.path.join(b.folder, ".venv", "Scripts", "python.exe"))
+        self.assertEqual(V.find_python(b.folder), os.path.join(b.folder, ".venv", "Scripts", "python.exe"))     # a .venv comes first
+        c = Applio(self, python=False)
+        os.makedirs(os.path.join(c.folder, "env", "python.exe"))                       # a folder of that name is no Python
+        self.assertEqual(V.find_python(c.folder), "")
 
     def test_the_only_voice_and_its_longest_trained_file_are_taken(self):
         a = Applio(self, epochs=(25, 100, 150, 9))
@@ -979,7 +986,7 @@ class FindTest(unittest.TestCase):
         b = Applio(self, python=False)
         text = message(self, V.find_voice, b.folder, "", "", 0.5)
         self.assertIn("Applio's own Python was not found in", text)
-        self.assertIn(".venv/bin/python and .venv/Scripts/python.exe", text)
+        self.assertIn("(looked for .venv/bin/python, .venv/Scripts/python.exe and env/python.exe). Install Applio with its own Python first.", text)
         c = Applio(self, voices=())
         os.makedirs(os.path.join(c.logs, "mute"))                                      # Applio's own folders hold no voice
         self.assertIn(f"no trained voice in '{c.logs}'. Train one with Applio first.", message(self, V.find_voice, c.folder, "", "", 0.5))
@@ -1808,7 +1815,8 @@ class JoinNodeTest(unittest.TestCase):
 
 # ================================================================ the pack: registration, version, docs
 
-NODES = {"BFSVoicePick": "BFS Voice Pick", "BFSVoiceConvert": "BFS Voice Convert", "BFSVoiceJoin": "BFS Voice Join"}
+NODES = {"BFSVoicePick": "BFS Voice Pick", "BFSVoiceConvert": "BFS Voice Convert", "BFSVoiceJoin": "BFS Voice Join",
+         "BFSVoiceVideo": "BFS Voice Video"}
 DOCS = ROOT / "web" / "js" / "docs"
 
 
@@ -1828,7 +1836,7 @@ class RegistrationTest(unittest.TestCase):
         self.assertNotIn("try:", block)
 
     def test_the_version(self):
-        self.assertIn('version = "1.132.0"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('version = "1.133.0"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     def test_the_module_offers_exactly_these_nodes(self):
         self.assertEqual(set(V.NODE_CLASS_MAPPINGS), set(NODES))
@@ -1845,6 +1853,8 @@ class RegistrationTest(unittest.TestCase):
                 self.assertNotIn(package, text, (name, package))
 
     def test_the_packs_requirements_do_not_grow_by_these_nodes(self):
+        # the whole list, on purpose: these nodes must add nothing. When another node of the pack needs a new package,
+        # this list is brought up to date in the same change.
         lines = [line.strip() for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual(lines, ["torch", "numpy", "Pillow", "safetensors", "librosa", "opencv-python", "scenedetect"])
 
@@ -1877,13 +1887,15 @@ class DocsTest(unittest.TestCase):
                 self.assertEqual(row.split("|")[2].strip(), shown, (key, name))
 
     def test_the_docs_say_what_matters(self):
-        pick, convert, join = (self.doc(key) for key in NODES)
+        pick, convert, join, video = (self.doc(key) for key in NODES)
         for text in ("pitch_high_hz", "mixed", "two people talking at once", "BFS Voice Convert", "BFS Voice Join"):
             self.assertIn(text, pick)
         for text in ("core.py", ".venv", "logs", "f0_voiced", "804d930", "index_rate", "'trained'", "rmvpe", "Applio"):
             self.assertIn(text, convert)
         for text in ("full scale", "middle", "background_gain_db", "20 dB"):
             self.assertIn(text, join)
+        for text in ("ffmpeg", "not encoded again", "BFS Voice Files", "BFS Voice Join", "NAME_new_voice", "imageio-ffmpeg"):
+            self.assertIn(text, video)
 
     def test_the_readme_names_the_three_and_links_their_docs(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -1966,7 +1978,7 @@ class DocsTest(unittest.TestCase):
         for title in NODES.values():
             self.assertIn(title, head.splitlines()[0])           # the first line names every node
 
-    def test_every_input_and_output_of_the_three_nodes_has_a_tooltip(self):
+    def test_every_input_and_output_of_every_node_has_a_tooltip(self):
         for key in NODES:
             cls = V.NODE_CLASS_MAPPINGS[key]
             for group in cls.INPUT_TYPES().values():
@@ -2176,7 +2188,7 @@ class PickFiguresTest(unittest.TestCase):
         self.assertEqual([line.count("#") for line in report.splitlines() if "#" in line], [2])
 
 
-# ================================================================ the rules of the picking, after the first review
+# ================================================================ the rules of the picking
 # (two groups of pitch; how far a border reaches; where the mask joins; chains of short runs)
 
 
@@ -2465,7 +2477,7 @@ class ChainTest(unittest.TestCase):
         self.assertEqual(self.kinds([330.0] * 50 + [120.0] * 30 + [330.0] * 50), "lpl")
 
 
-# ================================================================ what the second review found untested
+# ================================================================ more of the conversion: what Applio prints, room on the card, the report
 
 class ConvertGapsTest(WithApplio):
     node = ConvertNodeTest.node
@@ -2586,9 +2598,11 @@ class ConvertGapsTest(WithApplio):
         released = threading.Event()
         self.addCleanup(released.set)
 
-        class Waited(threading.Thread):                                                    # the reader goes on only once it is waited for
-            def join(self, timeout=None):
-                released.set()
+        class Waited(threading.Thread):                                                    # the reader goes on only a second into the wait for it:
+            def join(self, timeout=None):                                                  # a wait that does not wait has judged the result long before
+                timer = threading.Timer(1.0, released.set)
+                timer.daemon = True
+                timer.start()
                 return super().join(timeout)
 
         self.applio.mode("no_index")                                                       # the index line comes right after the first line
@@ -2983,9 +2997,9 @@ class LongRunTest(WithApplio):
         self.applio.mode("nth:3:hang")
         x = three_bursts()
         self.assertEqual(len(V.plan_pieces(x, SR)), 3)
-        started, limits = self.clock(run_takes=50.0, hangs=3)
+        started, limits = self.clock(run_takes=30.0, hangs=3)                            # 30 s a piece: after two, the 60 s that are left could be enough
         text = message(self, self.convert, x, max_seconds=120.0)
-        self.assertEqual(limits, [120.0, 70.0, 20.0])                                    # what is left of the one clock, not 120 s for every run
+        self.assertEqual(limits, [120.0, 90.0, 60.0])                                    # what is left of the one clock, not 120 s for every run
         self.assertTrue(text.startswith("BFS Voice Convert: stopped after 2 minutes (max_minutes), at piece 3 of 3. Applio was ended. Its last lines:\n"), text)
         self.assertEqual(len(self.applio.runs()), 3)
         self.assertEqual(len(started), 3)
@@ -3220,7 +3234,7 @@ class JoinGapsTest(unittest.TestCase):
         self.assertIn("turned down by less than 0.1 dB", s.join(rest=barely, background=None, background_rate=None)[1])
 
 
-# ================================================================ what the first review's own planted bugs still got past
+# ================================================================ more of the joining and the picking
 
 class PickGapsTest(unittest.TestCase):
     def test_the_voice_level_is_where_most_of_the_voice_lies_below_and_pauses_are_measured_from_it(self):
@@ -3314,7 +3328,7 @@ class PickGapsTest(unittest.TestCase):
         self.assertIn("\nOne group of pitch: around 220 Hz (204 to 236, 1.0 s).\n", report([(220.0, 204.0, 236.0, 1.0)], 0.0))
 
 
-# ================================================================ what the third review found
+# ================================================================ a small group of pitch, whole Hz, chains of short runs, where a piece ends
 
 def group_lines(*parts):
     """What the report says about the groups of pitch, for runs given as (Hz, steps): one line, or two."""
@@ -3572,6 +3586,1946 @@ class LastWordsTest(unittest.TestCase):
         self.assertEqual(V.PIECE_MAX_S, 30.0)
         found = [float(v) for v in re.findall(r"without a silence of more than (\d+(?:\.\d+)?) s", convert)]
         self.assertEqual(found, [2 * V.PIECE_EDGE_S])
+
+
+# ================================================================ release 1.133.0: the video node
+
+import hashlib
+import signal
+import types
+
+FFMPEG_STAND_IN = r'''"""Stand-in for ffmpeg, called as: stand_in.py MODE VIDEO SOUND OUT [GOOD]. It notes what it was handed and does what
+MODE says. "nothing": it writes no file and ends well, as ffmpeg does with -n when the file is there."""
+import json, os, shutil, struct, sys, time, wave
+
+mode, video, sound, out = sys.argv[1:5]
+with wave.open(sound, "rb") as w:
+    data = w.readframes(w.getnframes())
+    seen = {"channels": w.getnchannels(), "rate": w.getframerate(), "frames": w.getnframes(), "there": os.path.exists(out),
+            "peak": max(map(abs, struct.unpack("<%dh" % (len(data) // 2), data)), default=0) / 32767.0}
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.json"), "w") as fh:
+    json.dump(seen, fh)
+print("stand-in ffmpeg:", mode, flush=True)
+if mode == "fail":
+    print("Conversion failed!")
+    sys.exit(1)
+if mode == "garbage":
+    open(out, "w").write("this is no video")
+if mode == "picture only":
+    shutil.copyfile(video, out)                      # a video, but without the new sound
+if mode in ("good", "good, then fail"):
+    shutil.copyfile(sys.argv[5], out)                # a video with a picture and a sound
+if mode == "good, then fail":
+    print("the last picture could not be written")   # the file looks whole, and ffmpeg says it is not
+    sys.exit(1)
+if mode == "hang":
+    open(out, "w").write("half")
+    time.sleep(40)
+'''
+
+
+def make_video(path, seconds=1.0, fps=10, picture=True, sound=False, rate=16000, sound_seconds=None, sound_from=0.0, inside=None,
+               sound_gap=None):
+    """A small video file made without ffmpeg: a picture, a sound track (a tone), or both. Inside it is what its
+    ending says. `sound_seconds`: the sound track's own length, when it is not the picture's; `sound_from`: when the
+    sound track begins. `path` may be something that can only be written to; then `inside` says what it is.
+    The sound is handed to the encoder in frames of a tenth of a second, so that its track has several packets, each
+    with its own time stamp. `sound_gap`: (after how many seconds of sound, how many seconds are missing): from there
+    on the time stamps jump on by that much while the samples go on without a break."""
+    import av
+    inside = inside or ("matroska" if os.path.splitext(path)[1].lower() in (".mkv", ".webm") else "mov")
+    with av.open(path, "w", format=inside) as container:
+        v = a = None
+        if picture:
+            v = container.add_stream("mpeg4", rate=fps)
+            v.width, v.height, v.pix_fmt = 64, 48, "yuv420p"
+        if sound:
+            a = container.add_stream("pcm_s16le", rate=rate, layout="mono")
+        if v is not None:
+            for k in range(int(round(seconds * fps))):
+                frame = av.VideoFrame.from_ndarray(np.full((48, 64, 3), (k * 23) % 255, dtype=np.uint8), format="rgb24")
+                for packet in v.encode(frame):
+                    container.mux(packet)
+            for packet in v.encode(None):
+                container.mux(packet)
+        if a is not None:
+            t = np.arange(int(round((sound_seconds or seconds) * rate))) / rate
+            samples = (8000 * np.sin(2 * np.pi * 440 * t)).astype(np.int16)
+            step, start = int(round(0.1 * rate)), int(round(sound_from * rate))
+            gap_at, gap = (int(round(sound_gap[0] * rate)), int(round(sound_gap[1] * rate))) if sound_gap else (len(samples), 0)
+            for at in range(0, len(samples), step):
+                frame = av.AudioFrame.from_ndarray(samples[at:at + step][None], format="s16", layout="mono")
+                frame.sample_rate = rate
+                frame.pts = start + at + (gap if at >= gap_at else 0)
+                for packet in a.encode(frame):
+                    container.mux(packet)
+            for packet in a.encode(None):
+                container.mux(packet)
+
+
+def sha(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def picture_packets(path):
+    import av
+    with av.open(path) as container:
+        return [bytes(p) for p in container.demux(container.streams.video[0]) if p.size]
+
+
+def look(path):
+    """When the picture starts and when a burst in the sound begins (seconds, by the file's own time stamps), the
+    burst's pitch, and the sound's channels."""
+    import av
+    with av.open(path) as container:
+        v, a = container.streams.video[0], container.streams.audio[0]
+        picture = float(v.start_time * v.time_base) if v.start_time is not None else 0.0
+        first, parts, rate = None, [], 0
+        for frame in container.decode(a):
+            if first is None:
+                first = float(frame.pts * frame.time_base)
+            block = frame.to_ndarray()
+            parts.append(block.reshape(-1, frame.samples) if frame.format.is_planar else block.reshape(frame.samples, -1).T)
+            rate = frame.sample_rate
+    x = np.concatenate(parts, axis=1).astype(np.float64)
+    x = x / (np.abs(x).max() or 1.0)
+    on = int(np.argmax(np.abs(x[0]) > 0.3))
+    piece = x[0][on:on + rate // 4]
+    hz = float(np.argmax(np.abs(np.fft.rfft(piece * np.hanning(len(piece))))) * rate / len(piece))
+    return {"picture": picture, "burst": first + on / rate, "in_track": on / rate, "hz": hz, "channels": x.shape[0], "seconds": x.shape[1] / rate}
+
+
+def burst(at_s, seconds, hz=880.0, sr=44100, level=0.8):
+    """Silence, and from `at_s` on a tone."""
+    t = torch.arange(int(round(seconds * sr)), dtype=torch.float64) / sr
+    return torch.where(t >= at_s, level * torch.sin(2 * math.pi * hz * t), torch.zeros_like(t)).float()
+
+
+class WithVideoFolders(unittest.TestCase):
+    """ComfyUI's input, output and temp folders stand in a temp folder; what the console is told is kept in self.out."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="bfs_voice_video_test_")
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.input, self.output, self.temp = (os.path.join(self.root, n) for n in ("input", "output", "temp"))
+        self.folder = os.path.join(self.input, "videos_in")
+        self.written = os.path.join(self.output, "voice_convert")
+        os.makedirs(self.folder)
+        os.makedirs(self.output)
+        for name, value in (("_comfy_folders", lambda: (self.input, self.output)), ("_temp_root", lambda: self.temp)):
+            patcher = mock.patch.object(V, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.out = io.StringIO()
+        redirect = contextlib.redirect_stdout(self.out)
+        redirect.__enter__()
+        self.addCleanup(redirect.__exit__, None, None, None)
+
+    def write(self, sound, name="clip.mp4", sr=44100, folder="videos_in", output_folder="voice_convert"):
+        return V.BFSVoiceVideo().write(audio(sound, sr), folder, name, output_folder)
+
+    def left_behind(self):
+        """What a run left in the temp folder and, besides finished videos, in the output folder."""
+        found = os.listdir(self.temp) if os.path.isdir(self.temp) else []
+        for _base, _dirs, files in os.walk(self.output):
+            found += [f for f in files if f.startswith(".") or "_new_voice" not in f]
+        return found
+
+    @contextlib.contextmanager
+    def stand_in(self, mode, good=None):
+        """ffmpeg is the stand-in script for a while -> the list every call is added to: what the node asked for."""
+        script = os.path.join(self.root, "stand_in.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(FFMPEG_STAND_IN)
+        calls = []
+
+        def command(ffmpeg, video, sound, out, read_as, offset=0.0):
+            calls.append({"ffmpeg": ffmpeg, "video": video, "sound": sound, "out": out, "read_as": read_as, "offset": offset})
+            return [sys.executable, script, mode, video, sound, out, *([good] if good else [])]
+
+        with mock.patch.object(V, "_ffmpeg", lambda: "stand-in"), mock.patch.object(V, "remux_command", command):
+            yield calls
+
+    def seen(self):
+        with open(os.path.join(self.root, "seen.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def good(self, name="good.mp4"):
+        """A whole video, picture and sound, for the stand-in to hand back."""
+        path = os.path.join(self.root, name)
+        make_video(path, sound=True)
+        return path
+
+
+class VideoTest(WithVideoFolders):
+    def test_the_inputs_and_outputs(self):
+        node = V.BFSVoiceVideo
+        types_ = node.INPUT_TYPES()
+        self.assertEqual(list(types_), ["required"])
+        req = types_["required"]
+        self.assertEqual(list(req), ["audio", "folder", "name", "output_folder"])
+        self.assertEqual([req[k][0] for k in req], ["AUDIO", "STRING", "STRING", "STRING"])
+        self.assertEqual([req[k][1].get("default") for k in list(req)[1:]], ["voice_in", "", "voice_convert"])
+        for name, (_, opts) in req.items():
+            self.assertGreater(len(opts["tooltip"]), 20, name)
+        self.assertEqual((node.RETURN_TYPES, node.RETURN_NAMES), (("STRING",), ("video_path",)))
+        self.assertEqual(len(node.OUTPUT_TOOLTIPS), 1)
+        self.assertIs(node.OUTPUT_NODE, True)
+        self.assertEqual(node.CATEGORY, "BFS/voice")
+        self.assertEqual(V.NODE_CLASS_MAPPINGS["BFSVoiceVideo"], node)
+        self.assertEqual(V.NODE_DISPLAY_NAME_MAPPINGS["BFSVoiceVideo"], "BFS Voice Video")
+        self.assertEqual(list(inspect.signature(getattr(node, node.FUNCTION)).parameters), ["self", "audio", "folder", "name", "output_folder"])
+        self.assertFalse(hasattr(node, "VALIDATE_INPUTS"))
+
+    def test_the_command_copies_the_picture_writes_only_the_sound_and_never_over_a_file(self):
+        head = ["-hide_banner", "-loglevel", "error", "-nostdin", "-n"]
+        common = ["-map", "0:v", "-map", "1:a:0", "-c:v", "copy", "-copyinkf"]
+        self.assertEqual(V.remux_command("ffmpeg", "in/a.mp4", "new.wav", "out/x.mp4", read_as="mov"),
+                         ["ffmpeg", *head, "-f", "mov", "-i", "in/a.mp4", "-f", "wav", "-i", "new.wav", *common, "-c:a", "aac", "-b:a", "256k",
+                          "-map_metadata", "0", "-movflags", "+faststart", "out/x.mp4"])
+        for ending in (".mov", ".m4v", ".MP4"):
+            self.assertEqual(V.remux_command("f", "a", "s", "x" + ending, read_as="mov")[-3:], ["-movflags", "+faststart", "x" + ending])
+            self.assertIn("aac", V.remux_command("f", "a", "s", "x" + ending, read_as="mov"))
+        self.assertEqual(V.remux_command("f", "a.mkv", "s.wav", "x.mkv", read_as="matroska"),
+                         ["f", *head, "-f", "matroska", "-i", "a.mkv", "-f", "wav", "-i", "s.wav", *common, "-c:a", "aac", "-b:a", "256k", "-map_metadata", "0", "x.mkv"])
+        self.assertEqual(V.remux_command("f", "a.webm", "s.wav", "x.webm", read_as="matroska"),
+                         ["f", *head, "-f", "matroska", "-i", "a.webm", "-f", "wav", "-i", "s.wav", *common, "-c:a", "libopus", "-b:a", "256k", "-map_metadata", "0", "x.webm"])
+        late = V.remux_command("f", "a.mp4", "s.wav", "x.mp4", read_as="mov", offset=0.4765)
+        self.assertEqual(late[6:16], ["-f", "mov", "-i", "a.mp4", "-itsoffset", "0.476500", "-f", "wav", "-i", "s.wav"])   # the offset belongs to the sound, not the video
+        self.assertNotIn("-itsoffset", V.remux_command("f", "a.mp4", "s.wav", "x.mp4", read_as="mov", offset=0.0))
+        self.assertNotIn("-itsoffset", V.remux_command("f", "a.mp4", "s.wav", "x.mp4", read_as="mov", offset=-0.2))
+        self.assertNotIn("-y", V.remux_command("f", "a.mp4", "s.wav", "x.mp4", read_as="mov"))
+        with self.assertRaises(TypeError):
+            V.remux_command("f", "a.mp4", "s.wav", "x.mp4")                        # what the video is inside must be said
+        self.assertEqual(V.VIDEO_CODECS, {".mp4": "aac", ".mov": "aac", ".m4v": "aac", ".mkv": "aac", ".webm": "libopus"})
+        self.assertEqual(V.VIDEO_KINDS, {".mp4": "mov", ".mov": "mov", ".m4v": "mov", ".mkv": "matroska", ".webm": "matroska"})
+
+    def test_a_name_is_taken_by_making_the_file_and_is_never_one_that_is_there(self):
+        d = os.path.join(self.root, "names")
+        os.makedirs(d)
+        first = V.claim_name(d, "clip", ".mp4")
+        self.assertEqual(first, os.path.join(d, "clip_new_voice.mp4"))
+        self.assertEqual(os.path.getsize(first), 0)                                # the name is held by an empty file
+        self.assertEqual(V.claim_name(d, "clip", ".mp4"), os.path.join(d, "clip_new_voice_2.mp4"))
+        os.makedirs(os.path.join(d, "clip_new_voice_3.mp4"))                       # a folder takes the name as well
+        self.assertEqual(V.claim_name(d, "clip", ".mp4"), os.path.join(d, "clip_new_voice_4.mp4"))
+        self.assertEqual(V.claim_name(d, "clip", ".mkv"), os.path.join(d, "clip_new_voice.mkv"))
+        with open(first, "w") as fh:
+            fh.write("mine")
+        real, taken = open, []
+
+        def another_run_is_faster(path, mode="r", *args, **kwargs):               # the name is free when looked at, and taken when it is made
+            if mode == "xb" and not taken:
+                taken.append(path)
+                real(path, "wb").close()
+            return real(path, mode, *args, **kwargs)
+
+        with mock.patch.object(V, "open", another_run_is_faster, create=True):
+            got = V.claim_name(d, "clip", ".mp4")
+        self.assertEqual((taken, got), ([os.path.join(d, "clip_new_voice_5.mp4")], os.path.join(d, "clip_new_voice_6.mp4")))
+        with open(first) as fh:
+            self.assertEqual(fh.read(), "mine")
+
+    def test_what_a_video_says_about_itself(self):
+        path = os.path.join(self.folder, "clip.mp4")
+        make_video(path, seconds=1.5)
+        times = V.video_times(path, "mov")
+        self.assertEqual((times["picture"], times["sound"], times["sound_start"], times["left_out"]), (True, False, None, (0, 0)))
+        self.assertAlmostEqual(times["seconds"], 1.5, delta=0.11)
+        for name, inside in (("both.mp4", "mov"), ("both.mkv", "matroska"), ("both.webm", "matroska"), ("both.mov", "mov"), ("both.m4v", "mov")):
+            make_video(os.path.join(self.folder, name), seconds=1.5, sound=True)
+            times = V.video_times(os.path.join(self.folder, name), inside)
+            self.assertEqual((times["picture"], times["sound"], times["left_out"]), (True, True, (0, 0)), name)
+            self.assertAlmostEqual(times["seconds"], 1.5, delta=0.01, msg=name)
+            self.assertAlmostEqual(times["sound_start"] - times["file_start"], 0.0, delta=0.001, msg=name)
+        make_video(os.path.join(self.folder, "sound.mp4"), picture=False, sound=True)
+        times = V.video_times(os.path.join(self.folder, "sound.mp4"), "mov")
+        self.assertEqual((times["picture"], times["sound"]), (False, True))
+
+    def test_a_file_is_read_as_what_its_ending_says_and_as_nothing_else(self):
+        make_video(os.path.join(self.folder, "both.mkv"), sound=True)
+        make_video(os.path.join(self.folder, "both.mp4"), sound=True)
+        shutil.copyfile(os.path.join(self.folder, "both.mkv"), os.path.join(self.folder, "mkv_inside.mp4"))
+        shutil.copyfile(os.path.join(self.folder, "both.mp4"), os.path.join(self.folder, "mp4_inside.mkv"))
+        with wave_file.open(os.path.join(self.folder, "wav_inside.mp4"), "wb") as w:
+            w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000), w.writeframes(b"\x00\x00" * 16000)
+        with open(os.path.join(self.folder, "list.mp4"), "w") as fh:               # a list that names another file: left to itself PyAV follows it
+            fh.write("ffconcat version 1.0\nfile 'both.mp4'\n")
+        with open(os.path.join(self.folder, "text.mkv"), "w") as fh:
+            fh.write("no video at all")
+        for name in ("mkv_inside.mp4", "mp4_inside.mkv", "wav_inside.mp4", "list.mp4", "text.mkv"):
+            with self.assertRaises(Exception, msg=name):
+                V.video_times(os.path.join(self.folder, name), V.VIDEO_KINDS[os.path.splitext(name)[1]])
+            text = message(self, self.write, burst(0.2, 1.0), name=name)
+            self.assertTrue(text.startswith(f"BFS Voice Video: '{name}' could not be read as a video ("), text)
+            self.assertTrue(text.endswith("). A file is read as what its ending says: if it is another kind of file, give it the ending of what it is."), text)
+        self.assertEqual(self.left_behind(), [])
+        self.assertFalse(os.path.exists(self.written))
+
+    def test_what_cannot_be_written_stops_with_a_message_and_writes_nothing(self):
+        make_video(os.path.join(self.folder, "clip.mp4"))
+        make_video(os.path.join(self.folder, "other.mkv"))
+        make_video(os.path.join(self.folder, "talk.mp4"), seconds=1.5, sound=True)
+        make_video(os.path.join(self.folder, "sound.mp4"), picture=False, sound=True)
+        open(os.path.join(self.folder, "notes.txt"), "w").close()
+        os.makedirs(os.path.join(self.folder, "folder.mp4"))
+        tone = burst(0.2, 1.0)
+        windows = os.name == "nt"
+        plain_name = f"must be a plain file name, without a folder{' and without a colon' if windows else ''}; the folder goes into folder."
+        elsewhere = plain_name if windows else "is not in"                         # on Linux a backslash and a colon are letters of a name: no such file
+        cases = [
+            (dict(name=""), "BFS Voice Video: name is empty. Connect BFS Voice Files' name, or type the video's file name."),
+            (dict(name="sub/clip.mp4"), f"BFS Voice Video: name ('sub/clip.mp4') {plain_name}"),
+            (dict(name="sub/speech.wav"), f"BFS Voice Video: name ('sub/speech.wav') {plain_name}"),       # a sound file's name is no other
+            (dict(name="..\\clip.mp4"), elsewhere),
+            (dict(name=os.path.join(self.folder, "clip.mp4")), plain_name),
+            (dict(name="C:clip.mp4"), elsewhere),
+            (dict(name=".."), plain_name),
+            (dict(name="clip.avi"), "BFS Voice Video: 'clip.avi' is not a video this node can write (it writes mp4, mov, m4v, mkv, webm)."),
+            (dict(name="clip"), "BFS Voice Video: 'clip' is not a video this node can write"),
+            (dict(name="notes.txt"), "is not a video this node can write"),
+            (dict(name="gone.mp4"), f"BFS Voice Video: 'gone.mp4' is not in '{self.folder}'. There: clip.mp4, other.mkv, sound.mp4, talk.mp4."),
+            (dict(name="folder.mp4"), "BFS Voice Video: 'folder.mp4' is not in"),
+            (dict(folder="nowhere"), f"BFS Voice Video: the folder '{os.path.join(self.input, 'nowhere')}' does not exist."),
+            (dict(folder=""), "BFS Voice Video: the folder '' does not exist."),
+            (dict(output_folder=""), "BFS Voice Video: output_folder is empty."),
+            (dict(output_folder=self.folder), f"BFS Voice Video: output_folder is the folder the video is in ('{self.folder}'). The new video would be read as "
+                                              "one more recording the next time. Choose another folder."),
+            (dict(output_folder=os.path.join(self.folder, "..", "videos_in")), "BFS Voice Video: output_folder is the folder the video is in"),
+            (dict(name="sound.mp4"), "BFS Voice Video: 'sound.mp4' holds no picture. This node puts a new sound under the picture of a video."),
+            (dict(sound=burst(0.2, 3.0)), "BFS Voice Video: the sound is 3.0 s long and the video 1.0 s. It is not this video's sound."),
+            (dict(sound=burst(0.2, 3.0), name="talk.mp4"), "BFS Voice Video: the sound is 3.0 s long and the video's sound 1.5 s. It is not this video's sound."),
+            (dict(sound=torch.zeros(0)), "BFS Voice Video: the sound is empty."),
+            (dict(sound=torch.full((44100,), float("nan"))), "BFS Voice Video: the sound holds values that are not numbers"),
+            (dict(sound=torch.zeros(2, 1, 44100)), "BFS Voice Video takes one sound at a time; this is a batch of 2"),
+        ]
+        for over, want in cases:
+            text = message(self, self.write, over.pop("sound", tone), **over)
+            self.assertIn(want, text, over)
+        with mock.patch.object(V, "_ffmpeg", lambda: ""):
+            self.assertEqual(message(self, self.write, tone), "BFS Voice Video: no ffmpeg was found on this server (looked in the folders of its PATH for the "
+                                                             "program ffmpeg, on Windows ffmpeg.exe, and for the imageio-ffmpeg package). Install ffmpeg.")
+        many = os.path.join(self.input, "many")
+        os.makedirs(many)
+        for k in range(23):
+            open(os.path.join(many, f"v{k:02d}.mp4"), "w").close()
+        text = message(self, self.write, tone, name="gone.mp4", folder="many")
+        self.assertTrue(text.endswith("v18.mp4, v19.mp4 and 3 more."), text)       # a folder full of videos is not listed whole
+        self.assertEqual(self.left_behind(), [])
+        self.assertEqual([f for _b, _d, files in os.walk(self.output) for f in files], [])
+        self.assertEqual(sorted(os.listdir(self.folder)), ["clip.mp4", "folder.mp4", "notes.txt", "other.mkv", "sound.mp4", "talk.mp4"])
+
+    def test_a_sound_file_among_the_recordings_is_passed_by_and_every_ending_bfs_voice_files_reads_is_known(self):
+        tone = burst(0.2, 1.0)
+
+        def never(*args, **kwargs):
+            raise AssertionError("nothing is looked at for a sound file")
+
+        with mock.patch.object(V, "_ffmpeg", never), mock.patch.object(V, "video_times", never):
+            for name in ("speech.wav", "Speech.MP3", "talk.m4a"):                  # the file need not be looked for
+                self.assertEqual(self.write(tone, name=name), {"ui": {"images": [], "animated": (False,)}, "result": ("",)}, name)
+        self.assertEqual(self.out.getvalue().splitlines()[0],
+                         "[BFSNodes] Voice Video: 'speech.wav' is a sound file: there is no picture to put the new sound under. Nothing was written.")
+        self.assertEqual(len(self.out.getvalue().splitlines()), 3)
+        self.assertFalse(os.path.exists(self.written))
+        self.assertEqual(self.left_behind(), [])
+        tree = ast.parse((ROOT / "bfs_voice_dataset.py").read_text(encoding="utf-8"))
+        (read,) = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "MEDIA_EXTENSIONS"]
+        self.assertEqual(set(read) - set(V.VIDEO_CODECS), set(V.SOUND_ENDINGS))    # what BFS Voice Files hands on is a video written here, or a sound file
+        self.assertEqual(set(V.SOUND_ENDINGS) & set(V.VIDEO_CODECS), set())
+        self.assertEqual(V.SOUND_ENDINGS, (".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wma"))
+
+    def test_a_failing_ffmpeg_leaves_no_file_under_the_final_name(self):
+        source = os.path.join(self.folder, "clip.mp4")
+        make_video(source)
+        before = sha(source)
+        tone = burst(0.2, 1.0)
+        for mode, want in (("fail", "ffmpeg wrote no video (it ended with code 1). Its last lines:\nstand-in ffmpeg: fail\nConversion failed!"),
+                           ("garbage", "ffmpeg wrote no video (it ended with code 0). Its last lines:\nstand-in ffmpeg: garbage"),
+                           ("picture only", "ffmpeg wrote no video (it ended with code 0)"),
+                           ("nothing", "ffmpeg wrote no video (it ended with code 0)")):
+            with self.stand_in(mode):
+                text = message(self, self.write, tone)
+            self.assertIn("BFS Voice Video: " + want, text, mode)
+            self.assertEqual(self.left_behind(), [], mode)
+            self.assertEqual(os.listdir(self.written), [], mode)
+        started = []
+        real = V.subprocess.Popen
+
+        def popen(*args, **kwargs):
+            started.append(real(*args, **kwargs))
+            return started[-1]
+
+        begin = time.perf_counter()
+        with self.stand_in("hang"), mock.patch.object(V, "VIDEO_LIMIT_S", 1.5), mock.patch.object(V.subprocess, "Popen", popen):
+            text = message(self, self.write, tone)
+        self.assertLess(time.perf_counter() - begin, 20.0)
+        self.assertTrue(text.startswith("BFS Voice Video: stopped after 0.025 minutes. ffmpeg was ended. Its last lines:\n"), text)
+        self.assertIsNotNone(started[-1].poll())                                 # the program is gone
+        self.assertEqual(self.left_behind(), [])                                 # and the half-written file with it
+        self.assertEqual(os.listdir(self.written), [])
+        self.assertEqual(sha(source), before)
+        self.assertEqual(V.VIDEO_LIMIT_S, 1800.0)
+
+    def test_cancelling_ends_ffmpeg_and_leaves_nothing(self):
+        make_video(os.path.join(self.folder, "clip.mp4"))
+
+        class Interrupted(BaseException):
+            pass
+
+        started, calls = [], []
+        real = V.subprocess.Popen
+
+        def popen(*args, **kwargs):
+            started.append(real(*args, **kwargs))
+            return started[-1]
+
+        def check():
+            calls.append(1)
+            if len(calls) >= 3:
+                raise Interrupted()
+
+        begin = time.perf_counter()
+        with self.stand_in("hang"), mock.patch.object(V.subprocess, "Popen", popen), mock.patch.object(V, "_check_interrupt", check):
+            with self.assertRaises(Interrupted):
+                self.write(burst(0.2, 1.0))
+        self.assertLess(time.perf_counter() - begin, 20.0)
+        self.assertIsNotNone(started[-1].poll())
+        self.assertEqual(self.left_behind(), [])
+        self.assertEqual(os.listdir(self.written), [])
+
+    def test_a_file_that_is_there_is_never_replaced_and_the_console_says_what_was_written(self):
+        make_video(os.path.join(self.folder, "clip.mp4"))
+        good, tone = self.good(), burst(0.2, 1.0)
+        os.makedirs(self.written)
+        mine = os.path.join(self.written, "clip_new_voice.mp4")
+        with open(mine, "w") as fh:
+            fh.write("mine")
+        os.makedirs(os.path.join(self.written, "clip_new_voice_2.mp4"))            # a folder takes a name as well
+        with self.stand_in("good", good) as calls:
+            first = self.write(tone)
+            self.assertIs(self.seen()["there"], False)                             # ffmpeg makes the file it writes: nothing was there under that name
+            second = self.write(tone)
+        self.assertEqual(first["result"], (os.path.join(self.written, "clip_new_voice_3.mp4"),))
+        self.assertEqual(second["result"], (os.path.join(self.written, "clip_new_voice_4.mp4"),))
+        self.assertEqual(first["ui"], {"images": [{"filename": "clip_new_voice_3.mp4", "subfolder": "voice_convert", "type": "output"}], "animated": (True,)})
+        with open(mine) as fh:
+            self.assertEqual(fh.read(), "mine")
+        self.assertEqual(sha(first["result"][0]), sha(good))
+        parts = [c["out"] for c in calls]
+        self.assertEqual(len(set(parts)), 2)                                       # a name of its own for every run
+        for part in parts:
+            self.assertEqual(os.path.dirname(part), self.written)                  # beside the final name: the rename moves nothing
+            self.assertRegex(os.path.basename(part), r"^\.bfs_voice_video_[0-9a-f]{16}\.mp4$")
+            self.assertFalse(os.path.exists(part))
+        self.assertEqual([(c["ffmpeg"], c["video"], c["read_as"], c["offset"]) for c in calls], [("stand-in", os.path.join(self.folder, "clip.mp4"), "mov", 0.0)] * 2)
+        self.assertEqual(self.left_behind(), [])
+        said = [line for line in self.out.getvalue().splitlines() if line.startswith("[BFSNodes] Voice Video: wrote ")]
+        self.assertEqual(len(said), 2)
+        self.assertRegex(said[0], r"^\[BFSNodes\] Voice Video: wrote .*clip_new_voice_3\.mp4 \(1\.0 s of sound, picture copied, \d+\.\d s\)$")
+
+        def no_rename(src, dst):
+            raise OSError("the drive is full")
+
+        with self.stand_in("good", good), mock.patch.object(V.os, "replace", no_rename):
+            text = message(self, self.write, tone)
+        self.assertTrue(text.startswith("BFS Voice Video: the new video could not be given its name ('"), text)
+        self.assertIn("clip_new_voice_5.mp4': the drive is full).", text)
+        self.assertEqual(sorted(os.listdir(self.written)), ["clip_new_voice.mp4", "clip_new_voice_2.mp4", "clip_new_voice_3.mp4", "clip_new_voice_4.mp4"])
+        self.assertEqual(self.left_behind(), [])
+
+    def test_the_console_names_the_tracks_that_were_not_copied(self):
+        make_video(os.path.join(self.folder, "clip.mp4"), sound=True)
+        real = V.video_times
+        for left_out, words in (((1, 0), "; not copied: 1 other sound track"), ((2, 1), "; not copied: 2 other sound tracks and 1 subtitle track"),
+                                ((0, 3), "; not copied: 3 subtitle tracks")):
+            def times(path, read_as, left_out=left_out):
+                return {**real(path, read_as), "left_out": left_out}
+
+            with self.stand_in("good", self.good()), mock.patch.object(V, "video_times", times):
+                self.write(burst(0.2, 1.0))
+            self.assertTrue(self.out.getvalue().splitlines()[-1].endswith(" s)" + words), self.out.getvalue().splitlines()[-1])
+
+    def test_the_new_sound_starts_where_the_videos_own_sound_starts(self):
+        source = os.path.join(self.folder, "clip.mp4")
+        make_video(source, sound=True)
+        good, real = self.good(), V.video_times
+        for file_start, sound_start, offset, frames in ((0.0, 0.0, 0.0, 44100), (0.0, 0.25, 0.25, 44100), (0.5, 0.75, 0.25, 44100),
+                                                        (0.25, 0.0, 0.0, 44100 - 11025),       # the sound begins before the file does: that much of it goes
+                                                        (0.5, None, 0.0, 44100)):               # no sound track of its own: from the start of the file
+            def times(path, read_as, file_start=file_start, sound_start=sound_start):
+                found = real(path, read_as)
+                if os.path.basename(path) == "clip.mp4":                           # the source, not the file that was written
+                    found.update(file_start=file_start, sound_start=sound_start, sound=sound_start is not None)
+                return found
+
+            with self.stand_in("good", good) as calls, mock.patch.object(V, "video_times", times):
+                self.write(burst(0.2, 1.0))
+            self.assertAlmostEqual(calls[0]["offset"], offset, delta=1e-9, msg=(file_start, sound_start))
+            self.assertEqual(self.seen()["frames"], frames, (file_start, sound_start))
+
+    def test_the_sound_is_written_with_its_channels_one_or_two_and_more_as_one(self):
+        path = os.path.join(self.root, "two.wav")
+        x = torch.tensor([[0.5, -0.5, 0.25, 0.0], [1.0, 0.0, -1.0, 0.125]])
+        for scale in (1.0, 2.0):                                                   # above full scale: turned down, all channels alike
+            V.write_wav16(path, scale * x, 8000)
+            with wave_file.open(path, "rb") as w:
+                self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()), (2, 2, 8000, 4))
+                got = np.frombuffer(w.readframes(4), dtype="<i2").astype(np.float64) / 32767.0
+            want = np.array([0.5, 1.0, -0.5, 0.0, 0.25, -1.0, 0.0, 0.125])       # sample by sample, channel after channel
+            self.assertLess(float(np.abs(got - want).max()), 1e-4, scale)
+        V.write_wav16(path, x[0], 8000)                                            # one channel, as before
+        with wave_file.open(path, "rb") as w:
+            self.assertEqual((w.getnchannels(), w.getnframes()), (1, 4))
+        make_video(os.path.join(self.folder, "clip.mp4"))
+        tone = burst(0.2, 1.0)
+        for sound, channels in ((tone, 1), (torch.stack([tone, 0.5 * tone]), 2), (torch.stack([tone, tone, tone]), 1), (torch.stack([tone] * 6), 1)):
+            with self.stand_in("good", self.good()):
+                self.write(sound)
+            self.assertEqual((self.seen()["channels"], self.seen()["rate"], self.seen()["frames"]), (channels, 44100, 44100), sound.shape)
+
+    def test_ffmpeg_is_the_servers_own_and_the_package_is_asked_only_when_it_is_installed(self):
+        bin_ = os.path.join(self.root, "bin")
+        os.makedirs(bin_)
+        program = os.path.join(bin_, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+        package = types.SimpleNamespace(get_ffmpeg_exe=lambda: os.path.join(self.root, "site-packages", "imageio_ffmpeg", "ffmpeg-made-up.exe"))
+        os.makedirs(os.path.dirname(package.get_ffmpeg_exe()))
+        with open(package.get_ffmpeg_exe(), "w") as fh:                            # the package's program is a file that is there
+            fh.write("")
+
+        def broken():
+            raise RuntimeError("no ffmpeg for this machine")
+
+        with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([os.path.join(self.root, "not_there"), bin_])}):
+            with mock.patch.dict(sys.modules, {"imageio_ffmpeg": package}):
+                self.assertEqual(V._ffmpeg(), package.get_ffmpeg_exe())            # nothing on PATH: the package's
+            with mock.patch.dict(sys.modules, {"imageio_ffmpeg": None}):           # not installed
+                self.assertEqual(V._ffmpeg(), "")
+            with mock.patch.dict(sys.modules, {"imageio_ffmpeg": types.SimpleNamespace(get_ffmpeg_exe=broken)}):
+                self.assertEqual(V._ffmpeg(), "")
+            with mock.patch.dict(sys.modules, {"imageio_ffmpeg": types.SimpleNamespace(get_ffmpeg_exe=lambda: None)}):
+                self.assertEqual(V._ffmpeg(), "")
+            with open(program, "w") as fh:
+                fh.write("")
+            os.chmod(program, 0o755)
+            with mock.patch.dict(sys.modules, {"imageio_ffmpeg": package}):
+                self.assertEqual(V._ffmpeg(), program)                             # the one on PATH comes before the package's
+        tree = ast.parse((ROOT / "bfs_voice_convert.py").read_text(encoding="utf-8"))
+        where = []                                                                 # the package is no requirement: asked for in one place, inside a try
+        for function in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+            for node in ast.walk(function):
+                if isinstance(node, ast.Try):
+                    where += [function.name for sub in ast.walk(node) if isinstance(sub, ast.Import) and any(a.name == "imageio_ffmpeg" for a in sub.names)]
+        self.assertEqual(where, ["_ffmpeg"])
+        self.assertEqual(sum(isinstance(n, (ast.Import, ast.ImportFrom)) and "imageio_ffmpeg" in ast.dump(n) for n in ast.walk(tree)), 1)
+        for name in ("requirements.txt", "pyproject.toml"):
+            self.assertNotIn("imageio", (ROOT / name).read_text(encoding="utf-8").lower(), name)
+        self.assertEqual(list(inspect.signature(V._ffmpeg).parameters), [])        # nothing is handed to it: no value of a workflow has a say
+
+    def test_what_the_package_names_counts_only_as_the_full_path_of_a_file_that_is_there(self):
+        bare = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+        here, sub, kept = (os.path.join(self.root, n) for n in ("started_in", os.path.join("started_in", "bin"), "site-packages"))
+        for folder in (here, sub, kept):
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, bare), "w") as fh:                    # each name below is a file there, seen from `here`
+                fh.write("")
+        package = lambda path: types.SimpleNamespace(get_ffmpeg_exe=lambda: path)
+        back = os.getcwd()
+        os.chdir(here)                                                             # the folder ComfyUI was started in holds one
+        try:
+            with mock.patch.dict(os.environ, {"PATH": os.path.join(self.root, "not_there")}):
+                for named in (bare, os.path.join(".", bare), os.path.join("bin", bare),         # a bare name, a relative one
+                              os.path.join(self.root, "gone", bare)):                           # a full path to a file that is not there
+                    with mock.patch.dict(sys.modules, {"imageio_ffmpeg": package(named)}):
+                        self.assertEqual(V._ffmpeg(), "", named)
+                with mock.patch.dict(sys.modules, {"imageio_ffmpeg": package(os.path.join(kept, bare))}):
+                    self.assertEqual(V._ffmpeg(), os.path.join(kept, bare))                     # a full path to a file that is there
+        finally:
+            os.chdir(back)
+
+    def test_ffmpeg_gets_the_servers_program_full_paths_and_nothing_else_of_the_workflow(self):
+        video = os.path.join(self.folder, "-y.mp4")                                # a name that looks like an option
+        make_video(video)
+        good, runs = self.good(), []
+
+        def run(argv, cwd, env, max_seconds, label, watch=(), program=""):
+            runs.append({"argv": list(argv), "cwd": cwd, "env": env, "max_seconds": max_seconds, "label": label, "program": program})
+            shutil.copyfile(good, argv[-1])
+            return 0, [], 0.5, set()
+
+        with mock.patch.object(V, "_ffmpeg", lambda: "/the/servers/ffmpeg"), mock.patch.object(V, "run_program", run):
+            result = self.write(burst(0.2, 1.0), name="-y.mp4")
+        (seen,) = runs
+        argv = seen["argv"]
+        sound, part = argv[13], argv[-1]
+        self.assertEqual(argv, V.remux_command("/the/servers/ffmpeg", video, sound, part, read_as="mov", offset=0.0))
+        self.assertEqual(argv[9], video)
+        self.assertTrue(all(os.path.isabs(p) for p in (video, sound, part)))       # a full path is never read as an option
+        self.assertEqual(os.path.dirname(part), self.written)
+        self.assertEqual(os.path.dirname(os.path.dirname(sound)), self.temp)
+        self.assertTrue(os.path.basename(os.path.dirname(sound)).startswith("bfs_voice_video_"))
+        self.assertEqual((seen["cwd"], seen["max_seconds"], seen["label"], seen["program"]), (os.path.dirname(sound), V.VIDEO_LIMIT_S, "Voice Video", "ffmpeg"))
+        self.assertEqual(seen["env"], dict(os.environ))
+        self.assertEqual(result["result"], (os.path.join(self.written, "-y_new_voice.mp4"),))
+        self.assertEqual(self.left_behind(), [])
+
+    def test_an_ffmpeg_that_cannot_be_started_is_said_in_plain_words(self):
+        make_video(os.path.join(self.folder, "clip.mp4"))
+        missing = os.path.join(self.root, "no_such_ffmpeg")
+        with mock.patch.object(V, "_ffmpeg", lambda: missing):
+            text = message(self, self.write, burst(0.2, 1.0))
+        self.assertTrue(text.startswith("BFS Voice Video: ffmpeg could not be started ("), text)
+        self.assertIn("no_such_ffmpeg", text)
+        self.assertEqual(self.left_behind(), [])
+        self.assertEqual(os.listdir(self.written), [])
+
+    def test_a_folder_outside_comfyui_is_used_as_it_is_and_only_what_is_in_the_output_folder_is_shown(self):
+        elsewhere_in, elsewhere_out = os.path.join(self.root, "elsewhere", "in"), os.path.join(self.root, "elsewhere", "out")
+        os.makedirs(elsewhere_in)
+        make_video(os.path.join(elsewhere_in, "clip.mp4"))
+        make_video(os.path.join(self.folder, "clip.mp4"))
+        with self.stand_in("good", self.good()) as calls:
+            far = self.write(burst(0.2, 1.0), folder=elsewhere_in, output_folder=elsewhere_out)
+            deep = self.write(burst(0.2, 1.0), output_folder="a/b")
+        self.assertEqual(calls[0]["video"], os.path.join(elsewhere_in, "clip.mp4"))
+        self.assertEqual(far, {"ui": {"images": [], "animated": (False,)}, "result": (os.path.join(elsewhere_out, "clip_new_voice.mp4"),)})   # ComfyUI shows only what is in its output folder
+        self.assertEqual(deep["result"], (os.path.join(self.output, "a", "b", "clip_new_voice.mp4"),))
+        self.assertEqual(deep["ui"], {"images": [{"filename": "clip_new_voice.mp4", "subfolder": "a/b", "type": "output"}], "animated": (True,)})
+        with self.stand_in("good", self.good()):                                   # ComfyUI's lists: one item each
+            got = V.BFSVoiceVideo().write(audio(burst(0.2, 1.0), 44100), ["videos_in"], ["clip.mp4"], ["voice_convert"])
+        self.assertEqual(got["result"], (os.path.join(self.written, "clip_new_voice.mp4"),))
+
+
+class RealVideoTest(WithVideoFolders):
+    """With a real ffmpeg. Without one these tests are skipped, and say so."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ffmpeg = V._ffmpeg()
+        if not cls.ffmpeg:
+            print("RealVideoTest skipped: no ffmpeg on PATH and no imageio-ffmpeg package", file=sys.stderr)
+            raise unittest.SkipTest("no ffmpeg on PATH and no imageio-ffmpeg package")
+
+    def ffmpeg_run(self, *args):
+        done = subprocess.run([self.ffmpeg, "-hide_banner", "-nostdin", "-y", *args], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr[-500:])
+
+    def source(self, name, sound="together", seconds=2.0, sound_at=1.0, stereo=False):
+        """A video made by ffmpeg: a test picture and a 440 Hz tone that begins at `sound_at`; the sound track or the
+        picture may start half a second late."""
+        ending = os.path.splitext(name)[1]
+        picture = ["-f", "lavfi", "-i", f"testsrc=d={seconds}:s=64x48:r=10"]
+        tone = ["-f", "lavfi", "-i", f"aevalsrc='if(gte(t,{sound_at}),0.8*sin(2*PI*440*t),0)':d={seconds}:s=44100"]
+        inputs = {"together": picture + tone, "sound late": picture + ["-itsoffset", "0.5"] + tone, "picture late": ["-itsoffset", "0.5"] + picture + tone,
+                  "none": picture}[sound]
+        codecs = ["-c:v", "libvpx", "-c:a", "libopus"] if ending == ".webm" else ["-c:v", "mpeg4", "-c:a", "aac"]
+        path = os.path.join(self.folder, name)
+        self.ffmpeg_run(*inputs, *codecs, *(["-ac", "2"] if stereo else []), *(["-f", "mp4"] if ending == ".m4v" else []), path)
+        return path
+
+    def test_the_picture_is_copied_bit_for_bit_and_the_sound_is_the_new_one(self):
+        source = self.source("my clip é.mp4", stereo=True)
+        before, old = sha(source), look(source)
+        new = torch.stack([burst(old["in_track"], old["seconds"]), 0.5 * burst(old["in_track"], old["seconds"])])
+        result = self.write(new, name="my clip é.mp4")
+        path = result["result"][0]
+        self.assertEqual(path, os.path.join(self.written, "my clip é_new_voice.mp4"))
+        self.assertEqual(result["ui"], {"images": [{"filename": "my clip é_new_voice.mp4", "subfolder": "voice_convert", "type": "output"}], "animated": (True,)})
+        self.assertEqual(picture_packets(path), picture_packets(source))
+        self.assertGreater(len(picture_packets(path)), 15)
+        got = look(path)
+        self.assertAlmostEqual(old["hz"], 440.0, delta=8.0)
+        self.assertAlmostEqual(got["hz"], 880.0, delta=8.0)
+        self.assertEqual(got["channels"], 2)
+        self.assertAlmostEqual(got["seconds"], old["seconds"], delta=0.06)
+        self.assertEqual(sha(source), before)                                    # the video itself is only read
+        self.assertEqual(self.left_behind(), [])
+        first = sha(path)
+        again = self.write(new, name="my clip é.mp4")["result"][0]               # a second run never replaces the first
+        self.assertEqual(again, os.path.join(self.written, "my clip é_new_voice_2.mp4"))
+        self.assertEqual(sha(path), first)
+        self.assertEqual(sorted(os.listdir(self.written)), ["my clip é_new_voice.mp4", "my clip é_new_voice_2.mp4"])
+
+    def test_the_sound_keeps_its_place_against_the_picture(self):
+        for ending in (".mp4", ".mkv", ".webm", ".mov"):
+            for kind in ("together", "sound late", "picture late"):
+                name = f"{kind.replace(' ', '_')}{ending}"
+                source = self.source(name, sound=kind)
+                old = look(source)
+                apart = {"together": 1.0, "sound late": 1.5, "picture late": 0.5}[kind]
+                if kind == "picture late" and ending in (".mp4", ".mov"):
+                    apart = 1.0                                                  # these hold the first picture longer instead of starting it late
+                self.assertAlmostEqual(old["burst"] - old["picture"], apart, delta=0.03, msg=name)
+                sr = 48000 if ending == ".webm" else 44100
+                new = burst(old["in_track"], old["seconds"], sr=sr)              # the new sound: as long as the old track, its burst at the same place
+                path = self.write(new, name=name, sr=sr)["result"][0]
+                got = look(path)
+                self.assertAlmostEqual(got["burst"] - got["picture"], old["burst"] - old["picture"], delta=0.005, msg=name)
+                self.assertAlmostEqual(got["hz"], 880.0, delta=8.0, msg=name)
+                self.assertEqual(picture_packets(path), picture_packets(source), name)
+
+    def test_a_video_without_sound_gets_the_sound_from_its_first_picture_on(self):
+        self.source("silent.mp4", sound="none", seconds=1.0)
+        result = self.write(burst(0.3, 1.0), name="silent.mp4")
+        got = look(result["result"][0])
+        self.assertAlmostEqual(got["burst"] - got["picture"], 0.3, delta=0.005)
+        self.source("silent.m4v", sound="none", seconds=1.0)                     # an m4v is written as what it is
+        self.assertEqual(self.write(burst(0.3, 1.0), name="silent.m4v")["result"][0], os.path.join(self.written, "silent_new_voice.m4v"))
+
+    def test_a_video_that_begins_between_two_whole_pictures_keeps_every_picture(self):
+        import av
+        whole = os.path.join(self.root, "whole.mkv")
+        self.ffmpeg_run("-f", "lavfi", "-i", "testsrc=d=3:s=64x48:r=10", "-c:v", "mpeg4", "-g", "10", "-bf", "0", whole)   # a whole picture every second
+        source = os.path.join(self.folder, "cut.mkv")
+        self.ffmpeg_run("-i", whole, "-ss", "0.45", "-c:v", "copy", "-copyinkf", source)                               # cut without encoding: it begins between two
+        with av.open(source) as container:
+            keys = [p.is_keyframe for p in container.demux(container.streams.video[0]) if p.size]
+        self.assertEqual((len(keys), keys[0], sum(keys)), (25, False, 2))
+        before = picture_packets(source)
+        path = self.write(burst(0.2, 2.5), name="cut.mkv")["result"][0]
+        self.assertEqual(picture_packets(path), before)                          # the pictures before the first whole one are kept as well
+
+    def test_the_title_stays_and_a_second_sound_track_and_subtitles_are_not_copied(self):
+        import av
+        subtitles = os.path.join(self.root, "s.srt")
+        with open(subtitles, "w") as fh:
+            fh.write("1\n00:00:00,500 --> 00:00:01,500\nhello\n")
+        source = os.path.join(self.folder, "rich.mkv")
+        self.ffmpeg_run("-f", "lavfi", "-i", "testsrc=d=2:s=64x48:r=10", "-f", "lavfi", "-i", "sine=f=440:d=2:r=44100", "-f", "lavfi", "-i", "sine=f=220:d=2:r=44100",
+                        "-i", subtitles, "-map", "0", "-map", "1", "-map", "2", "-map", "3", "-c:v", "mpeg4", "-c:a", "aac", "-c:s", "srt",
+                        "-metadata", "title=made up", source)
+        self.assertEqual(V.video_times(source, "matroska")["left_out"], (1, 1))
+        path = self.write(burst(0.2, 2.0), name="rich.mkv")["result"][0]
+        with av.open(path) as container:
+            self.assertEqual([s.type for s in container.streams], ["video", "audio"])
+            self.assertEqual(container.metadata.get("title"), "made up")
+        self.assertEqual(picture_packets(path), picture_packets(source))
+        self.assertTrue(self.out.getvalue().splitlines()[-1].endswith("; not copied: 1 other sound track and 1 subtitle track"), self.out.getvalue())
+
+    def test_ffmpeg_itself_never_writes_over_a_file_and_still_ends_well(self):
+        source = self.source("clip.mp4")
+        sound = os.path.join(self.root, "new.wav")
+        V.write_wav16(sound, burst(0.2, 2.0), 44100)
+        taken = os.path.join(self.root, "taken.mp4")
+        with open(taken, "w") as fh:
+            fh.write("mine")
+        done = subprocess.run(V.remux_command(self.ffmpeg, source, sound, taken, read_as="mov"), capture_output=True, text=True)
+        with open(taken) as fh:
+            self.assertEqual(fh.read(), "mine")
+        self.assertEqual(done.returncode, 0)                                     # which is why the node judges by the file, not by the code
+        fresh = os.path.join(self.root, "fresh.mp4")
+        done = subprocess.run(V.remux_command(self.ffmpeg, source, sound, fresh, read_as="mov"), capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stderr.strip()), (0, ""))        # -loglevel error: a good run prints nothing
+        self.assertEqual(picture_packets(fresh), picture_packets(source))
+
+
+class VideoWordsTest(unittest.TestCase):
+    def flat(self, key):
+        return " ".join((DOCS / f"{key}.md").read_text(encoding="utf-8").split())
+
+    def test_the_video_doc_says_of_every_input_and_output_what_its_tooltip_says(self):
+        doc = (DOCS / "BFSVoiceVideo.md").read_text(encoding="utf-8")
+        node = V.BFSVoiceVideo
+        row = lambda name: next(line for line in doc.splitlines() if line.startswith(f"| `{name}` |"))
+        for name, (_, opts) in node.INPUT_TYPES()["required"].items():
+            self.assertEqual(row(name).split("|")[3].strip().replace("`", ""), opts["tooltip"], name)
+        self.assertEqual(row("video_path").split("|")[2].strip(), node.OUTPUT_TOOLTIPS[0])
+
+    def test_the_video_doc_says_what_is_run_what_is_copied_and_what_a_workflow_can_reach(self):
+        doc = self.flat("BFSVoiceVideo")
+        for words in ("The picture is copied as it is, not encoded again, so it loses nothing and a long video takes seconds. The video file itself is only read.",
+                      "**The picture.** Every picture is copied as it is, and the time from each picture to the next stays: also in a video whose frame "
+                      "rate changes, and in one that was cut so that it begins between two whole pictures. Rotation, chapters and the title stay.",
+                      "**What is not copied.** The new sound is the video's only sound track. Other sound tracks and subtitles of the video are not copied; "
+                      "the console says how many were left out.",
+                      "**Sound and picture stay together.** When the video's own sound track starts later than the file, the new sound starts at the same "
+                      "moment. The sound must be this video's: as long as the video's own sound track, within one second (as long as the video, when it "
+                      "has no sound track). Another length stops the run.",
+                      "A file that is already there is never replaced: the next one is `NAME_new_voice_2`, and so on.",
+                      "It writes mp4, mov, m4v and mkv (sound as AAC) and webm (sound as Opus, at 48000 Hz).",
+                      "A file is read as what its ending says. A file of another kind under a video's ending stops the run.",
+                      "A sound file among the recordings (wav, mp3, m4a, flac, ogg, opus, aac, wma) has no picture: the node writes nothing for it, says so "
+                      "in the console, and the run goes on with the next file.",
+                      "**ffmpeg.** The node runs the ffmpeg program of the machine ComfyUI runs on: the first one in the folders of its PATH, else the one "
+                      "of the `imageio-ffmpeg` package when that is installed. Without either the run stops and says so. Nothing in a workflow chooses "
+                      "the program.",
+                      "**What a workflow can reach.** `folder` and `output_folder` take a full path, as in BFS Voice Files and BFS Voice Dataset;",
+                      "A workflow you were given can so read a video from any folder ComfyUI may read, and write a new video into any folder it may write;",
+                      "The file is written under another name (`.bfs_voice_video_...`) in the output folder and gets its name when it is whole, so a run "
+                      "that fails or is cancelled leaves no half-written video under the final name. Cancelling the run in ComfyUI ends ffmpeg; writing "
+                      "is stopped after 30 minutes."):
+            self.assertIn(words, doc)
+        self.assertEqual((V.VIDEO_SLACK_S, V.VIDEO_LIMIT_S, V.SOUND_BITRATE, V.NEW_VOICE), (1.0, 1800.0, "256k", "_new_voice"))
+        self.assertIn(", ".join(e[1:] for e in V.SOUND_ENDINGS), doc)             # the endings named are the module's
+
+    def test_the_readme_has_a_section_for_the_video_node(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        heading = "### BFS Voice Video (1.133.0)"
+        self.assertEqual(readme.count(heading), 1)
+        self.assertLess(readme.index("### BFS Voice Pick / BFS Voice Convert / BFS Voice Join (1.132.0)"), readme.index(heading))
+        section = " ".join(readme[readme.index(heading):].split())
+        for words in ("**BFS Voice Video** writes a copy of a video with a new sound, for example BFS Voice Join's. The picture is copied as it is, not "
+                      "encoded again; the video file itself is only read.",
+                      "It runs the ffmpeg of the machine ComfyUI runs on (the one on its PATH, else the one of the `imageio-ffmpeg` package when that is "
+                      "installed); nothing in a workflow chooses the program.",
+                      "A file that is already there is never replaced.",
+                      "[`web/js/docs/BFSVoiceVideo.md`](web/js/docs/BFSVoiceVideo.md)"):
+            self.assertIn(words, section)
+        self.assertIn("BFS Voice Files (name)  ----------------------------------------------> BFS Voice Video (name)", readme[readme.index(heading):])
+
+    def test_the_voice_sections_of_the_readme_keep_their_lines_short(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        long, drawing = [], False
+        for line in readme[readme.index("### BFS Voice Pick / BFS Voice Convert / BFS Voice Join (1.132.0)"):].splitlines():
+            if line.startswith("```"):
+                drawing = not drawing                                            # a drawing of the wiring is as wide as it is
+            elif not drawing and len(line) > 120:
+                long.append(line)
+        self.assertEqual(long, [])
+
+
+# ================================================================ release 1.133.0: what Join can tell of `rest`
+
+class JoinRestTest(unittest.TestCase):
+    """BFS Voice Pick's rest is silent wherever the voice was picked: by that Join tells another sound from it."""
+
+    STOP = ("BFS Voice Join: where the voice was picked, rest is {how} that voice, and BFS Voice Pick's rest is silent there. "
+            "So rest is another sound, or it was changed a great deal after BFS Voice Pick. Connect the rest output of the "
+            "BFS Voice Pick that pick comes from, not its voice output and not the vocals of the separation node; "
+            "music or another sound to lay under the result goes into background, not into rest.")
+    NOTE = ("rest is not silent where the voice was picked ({db} dB quieter than that voice); BFS Voice Pick's rest is silent there. "
+            "If rest was changed after BFS Voice Pick, what the change left is now under the new voice; if it is another sound, connect BFS Voice Pick's rest.")
+
+    def made_up(self, level_db=None, level=None):
+        """A pick of the second second of three at level 0.1, a new voice, and a rest that holds a tone where the voice
+        was picked: `level_db` against the picked voice, or `level` as it is."""
+        n = 3 * SR
+        t = torch.arange(n, dtype=torch.float64) / SR
+        mask = V.make_mask([(1.0, 2.0)], n, SR)
+        tone = math.sqrt(2.0) * torch.sin(2 * math.pi * 200 * t)                   # level 1 over whole periods; the part where the mask is 1 holds 192
+        level = 0.1 * 10 ** (level_db / 20) if level is None else level
+        return {"converted": (0.3 * torch.sin(2 * math.pi * 330 * t)).float(), "rate": SR, "rest": (level * tone).float()[None], "rest_rate": SR,
+                "pick": {"mask": mask, "sample_rate": SR, "level": 0.1, "middle_hz": 120.0, "stretches": []}}
+
+    def test_the_vocals_or_picks_voice_or_the_rest_of_another_pick_stop_the_run(self):
+        s = Scene()
+        self.assertEqual(V.level_where_picked(s.rest, s.pick["mask"]), 0.0)                  # Pick's own rest: exactly silent there
+        other = Scene(settings=ONLY_HIGH)                                                    # the other voice picked out of the same sound
+        for name, over in (("the vocals", dict(rest=s.vocals)), ("Pick's voice", dict(rest=s.voice)), ("the rest of another pick", dict(rest=other.rest)),
+                           ("the pick of another Pick", dict(pick=other.pick))):
+            self.assertEqual(message(self, s.join, **over), self.STOP.format(how="as loud as"), name)
+        two = Scene(channels=2)                                                              # and with two channels
+        self.assertEqual(message(self, two.join, rest=two.vocals), self.STOP.format(how="as loud as"))
+        text = message(self, V.BFSVoiceJoin().join, audio(s.converted, 48000), s.pick, audio(s.vocals), 0.0, 0.0)
+        self.assertEqual(text, self.STOP.format(how="as loud as"))
+
+    def test_half_as_loud_as_the_picked_voice_is_where_another_sound_begins(self):
+        self.assertEqual(V.REST_HOLDS_VOICE_DB, -6.0)
+        for level_db, how in ((3.0, "louder than"), (0.6, "louder than"), (0.4, "as loud as"), (-0.4, "as loud as"), (-0.6, "only 1 dB quieter than"),
+                              (-3.0, "only 3 dB quieter than"), (-5.9, "only 6 dB quieter than"), (-5.97, "only 6 dB quieter than")):
+            self.assertEqual(message(self, V.join_voice, **self.made_up(level_db)), self.STOP.format(how=how), level_db)
+        for level_db, shown in ((-6.03, 6), (-6.1, 6), (-20.0, 20), (-45.0, 45)):  # 6 dB is the line, to a few hundredths
+            out, report = V.join_voice(**self.made_up(level_db))
+            self.assertEqual(report, "BFS Voice Join: The new voice was turned down by 6.5 dB to the level of the voice it replaces. " + self.NOTE.format(db=shown), level_db)
+            self.assertEqual(out.shape, (1, 3 * SR))
+
+    def test_a_rest_that_is_silent_there_gets_no_word_and_one_that_is_not_gets_one(self):
+        usual = "BFS Voice Join: The new voice was turned down by 6.5 dB to the level of the voice it replaces."
+        self.assertEqual(V.join_voice(**self.made_up(level=0.0))[1], usual)
+        self.assertEqual(V.join_voice(**self.made_up(level=0.9 * V.SILENT))[1], usual)       # under what counts as silence
+        self.assertEqual(V.join_voice(**self.made_up(level=1.2 * V.SILENT))[1], usual + " " + self.NOTE.format(db=58))
+        s = Scene()
+        report = s.join()[1]
+        self.assertNotIn("rest is not silent", report)
+        self.assertEqual(s.join(rest=2.0 * s.rest)[1], report)                               # Pick's rest turned up: still silent there
+        hiss_ = 0.002 * torch.randn(s.n, generator=torch.Generator().manual_seed(3))[None]   # Pick's rest with a hiss laid over it
+        out, noted = s.join(rest=s.rest + hiss_)
+        self.assertRegex(noted, r"voice it replaces\. rest is not silent where the voice was picked \(3\d dB quieter than that voice\); BFS Voice Pick's rest is silent there\.")
+        self.assertTrue(torch.allclose(out, s.join()[0] + hiss_, atol=1e-6))                 # joined all the same: the note changes nothing
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            V.BFSVoiceJoin().join(audio(s.converted, 48000), s.pick, audio(s.rest + hiss_), 0.0, 0.0)
+        self.assertIn("rest is not silent where the voice was picked", said.getvalue())      # the console says it too
+
+    def test_with_nothing_picked_nothing_is_asked_of_rest(self):
+        s = Scene(settings={"pitch_low_hz": 600.0, "pitch_high_hz": 1000.0})
+        out, report = s.join(rest=s.vocals, background=None, background_rate=None)
+        self.assertTrue(torch.equal(out, s.vocals))
+        self.assertEqual(report, "BFS Voice Join: Nothing was picked: the sound is rest and background, without a new voice.")
+
+    def test_the_level_is_taken_where_the_mask_is_one_over_all_channels_block_by_block(self):
+        n = 5000
+        mask = V.make_mask([(0.1, 0.2)], n, SR)                                              # 1600 samples, a fade of 320 at each end
+        core = mask == 1.0
+        self.assertEqual(int(core.sum()), 960)
+        rest = torch.zeros(2, n)
+        rest[0, core] = 0.1
+        self.assertAlmostEqual(V.level_where_picked(rest, mask), 0.1 / math.sqrt(2.0), delta=1e-7)   # the second channel is silent there
+        self.assertAlmostEqual(V.level_where_picked(rest[:1], mask), 0.1, delta=1e-7)
+        only_fades = torch.ones(1, n)
+        only_fades[0, core] = 0.0
+        self.assertEqual(V.level_where_picked(only_fades, mask), 0.0)                        # in the fades and outside Pick's rest holds sound: not looked at
+        self.assertEqual(V.level_where_picked(torch.ones(1, n), torch.zeros(n)), 0.0)
+        noise = torch.randn(2, n, generator=torch.Generator().manual_seed(4))
+        whole = V.level_where_picked(noise, mask)
+        self.assertAlmostEqual(whole, float(noise[:, core].double().pow(2).mean().sqrt()), delta=1e-9)
+        for block in (1, 7, 1000, 4999):
+            with mock.patch.object(V, "LEVEL_BLOCK", block):
+                self.assertAlmostEqual(V.level_where_picked(noise, mask), whole, delta=1e-9, msg=block)
+
+    def test_a_voice_on_one_side_comes_back_in_the_middle_six_db_quieter_than_it_was_there(self):
+        x, _ = turns()
+        stereo = torch.stack([x, torch.zeros_like(x)])
+        r = V.pick_voice(stereo, SR, silence_db=35.0, **ONLY_LOW)
+        on = r["pick"]["mask"] > 0.5
+        out, _ = V.join_voice(resampled(r["voice"][0], SR, 48000), 48000, r["pick"], r["rest"], SR)
+        new = out - r["rest"]
+        for channel in (0, 1):
+            self.assertAlmostEqual(db(new[channel][on]), db(stereo[0][on]) - 6.02, delta=0.1, msg=channel)
+
+    def test_the_join_doc_says_what_is_looked_at_and_what_a_voice_on_one_side_comes_back_as(self):
+        doc = " ".join((DOCS / "BFSVoiceJoin.md").read_text(encoding="utf-8").split())
+        for words in ("`pick` and `rest` must come from the same BFS Voice Pick, of the same run. BFS Voice Pick's `rest` is silent wherever the voice was "
+                      "picked, and the node looks there. A `rest` that is there no more than 6 dB quieter than the picked voice (about half as loud), or "
+                      "louder, stops the run. Most often it is another sound: the vocals of the separation node, or BFS Voice Pick's `voice`. A `rest` "
+                      "that was changed a great deal after BFS Voice Pick stops the same way (music mixed into it, a long echo laid over a quiet voice): "
+                      "music belongs into `background`. A `rest` that is quieter there but not silent is joined, and the report says so: if you changed "
+                      "`rest` after BFS Voice Pick, what the change left there is now under the new voice.",
+                      "Stereo: the new voice sits in the middle. Where the old voice sat, left or right, is not kept. Its level is that of the old voice in "
+                      "the average of the channels: a voice that sat on one side only comes back in the middle about 6 dB quieter than it was on its side, "
+                      "and a voice whose two channels are partly out of phase quieter still; `voice_gain_db` makes up for that."):
+            self.assertIn(words, doc)
+
+
+# ================================================================ release 1.133.0: how long a long sound takes
+
+class ForecastTest(WithApplio):
+    """After the first piece the console says how long all pieces take, and no piece is started when the time cannot be enough."""
+
+    def paced(self, seconds):
+        """No program: piece k has taken seconds[k] when it is done -> the seconds each started piece was given."""
+        clock, given_ = [0.0], []
+
+        def run_piece(x, rate, found, work, k, pieces, whole_rate, **kwargs):
+            given_.append(kwargs["seconds_left"])
+            clock[0] += seconds[k]
+            return torch.zeros(int(round(x.numel() * 48000 / rate))), 48000, []
+
+        for patch in (mock.patch.object(V, "run_piece", run_piece), mock.patch.object(V, "_now", lambda: clock[0])):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return given_
+
+    def bursts(self, count, last=2.0):
+        """`count` bursts of 2 s with 1 s of silence between them (the last one `last` s): with the small constants one piece each."""
+        parts = []
+        for k in range(count):
+            parts += [hiss(last if k == count - 1 else 2.0, seed=k + 1), quiet(1.0)]
+        x = join(*parts[:-1])
+        self.assertEqual(len(V.plan_pieces(x, SR)), count)
+        return x
+
+    def said(self, start="[BFSNodes] Voice Convert: the first piece took "):
+        return [line for line in self.out.getvalue().splitlines() if line.startswith(start)]
+
+    def test_after_the_first_piece_the_console_says_how_long_all_pieces_take(self):
+        LongRunTest.small(self)
+        self.paced([40.0] * 5)
+        self.convert(self.bursts(5), max_seconds=1800.0)
+        self.assertEqual(self.said(), ["[BFSNodes] Voice Convert: the first piece took 40 s. At that pace all 5 pieces take about 4 minutes; max_minutes is 30."])
+        lines = [line for line in self.out.getvalue().splitlines() if line.startswith("[BFSNodes] Voice Convert: ")]
+        self.assertEqual([line.split(": ", 1)[1][:13] for line in lines[:3]], ["piece 1 of 5 ", "the first pie", "piece 2 of 5 "])     # between the first piece and the second
+
+    def test_the_line_is_given_once_for_two_pieces_and_more_and_not_for_one(self):
+        LongRunTest.small(self)
+        self.paced([20.0] * 3)
+        self.convert(self.bursts(3), max_seconds=90.0)
+        self.assertEqual(self.said(), ["[BFSNodes] Voice Convert: the first piece took 20 s. At that pace all 3 pieces take about 1 minute; max_minutes is 1.5."])
+        self.convert(self.bursts(2), max_seconds=600.0)
+        self.assertEqual(self.said()[1:], ["[BFSNodes] Voice Convert: the first piece took 20 s. At that pace all 2 pieces take about 1 minute; max_minutes is 10."])
+        self.convert(join(quiet(0.5), voice(220, 1.0), quiet(0.5)), max_seconds=600.0)       # one piece
+        self.assertEqual(len(self.said()), 2)
+
+    def test_no_piece_is_started_when_the_pieces_left_need_more_time_than_is_left(self):
+        LongRunTest.small(self)
+        x = self.bursts(6)
+        given_ = self.paced([50.0] * 6)
+        text = message(self, self.convert, x, max_seconds=180.0)
+        sizes = [b - a for a, b in (V.handed(piece, len(x), SR) for piece in V.plan_pieces(x, SR))]
+        need = 0.8 * V.least_seconds([50.0] * 3, sizes[:3], sizes[3:])
+        self.assertTrue(110.0 < need <= 120.0, need)                                         # three pieces at four fifths of 50 s, the last a little shorter
+        self.assertEqual(text, "BFS Voice Convert: stopped before piece 4 of 6, because by the pieces done the time is not enough: the 3 pieces done took "
+                               f"150 s, the 3 that are left take {need / 60:.1f} minutes even at 80% of the time of the fastest of them, and 0.5 of the "
+                               "3 minutes (max_minutes) are left. The pieces converted so far are not kept. At the pace so far all 6 pieces take about "
+                               "5 minutes. Set max_minutes to 7 or more (25% above that) and queue again. This is an estimate from the pieces done: "
+                               "pieces longer than those take longer.")
+        self.assertEqual(given_, [180.0, 130.0, 80.0])                                       # the fourth piece was not started
+        self.assertEqual(self.applio.left_in_temp(), [])
+
+    def test_time_that_is_just_enough_stops_nothing(self):
+        LongRunTest.small(self)
+        given_ = self.paced([30.0] * 4)
+        out, rate, _, took = self.convert(self.bursts(4), max_seconds=121.0)
+        self.assertEqual((given_, took), ([121.0, 91.0, 61.0, 31.0], 120.0))
+
+    def test_a_slow_first_piece_alone_stops_nothing(self):
+        LongRunTest.small(self)
+        given_ = self.paced([100.0, 5.0, 5.0, 5.0])                                          # the first start is often the slowest
+        self.convert(self.bursts(4), max_seconds=120.0)
+        self.assertEqual(given_, [120.0, 20.0, 15.0, 10.0])
+
+    def test_a_short_last_piece_is_counted_as_short(self):
+        LongRunTest.small(self)
+        given_ = self.paced([40.0, 40.0, 40.0, 5.0])
+        self.convert(self.bursts(4, last=0.4), max_seconds=140.0)                            # 20 s are left for a piece a fifth as long
+        self.assertEqual(given_, [140.0, 100.0, 60.0, 20.0])
+
+    def test_the_least_the_pieces_to_come_can_take(self):
+        self.assertEqual(V.least_seconds([40.0, 20.0], [100, 100], [100, 50, 200]), 20.0 + 10.0 + 20.0)    # as long: as long; half as long: half; longer: no less
+        self.assertEqual(V.least_seconds([100.0, 5.0], [10, 10], [10]), 5.0)                 # of the pieces done the one that says least counts
+        self.assertEqual(V.least_seconds([30.0, 10.0], [300, 30], [300]), 10.0)              # a short piece that took 10 s: a long one takes no less
+        self.assertEqual(V.least_seconds([30.0, 30.0], [300, 300], []), 0.0)
+
+    def test_the_stop_names_the_value_to_set_or_says_that_the_recording_is_too_long(self):
+        text = str(V.too_slow(1800.0, 63, [40.0, 38.0, 39.0], 0.8 * 38.0 * 60, 1683.0, 0.8))
+        self.assertEqual(text, "BFS Voice Convert: stopped before piece 4 of 63, because by the pieces done the time is not enough: the 3 pieces done took "
+                               "117 s, the 60 that are left take 30.4 minutes even at 80% of the time of the fastest of them, and 28.1 of the 30 minutes "
+                               "(max_minutes) are left. The pieces converted so far are not kept. At the pace so far all 63 pieces take about 41 minutes. "
+                               "Set max_minutes to 52 or more (25% above that) and queue again. This is an estimate from the pieces done: pieces longer "
+                               "than those take longer.")                                    # 39 s x 63, and a quarter more
+        text = str(V.too_slow(1800.0, 63, [200.0, 200.0, 200.0], 0.8 * 200.0 * 60, 1200.0, 0.8))
+        self.assertTrue(text.endswith("The pieces converted so far are not kept. At the pace so far all 63 pieces take about 210 minutes, more than "
+                                      "max_minutes can be set to (180): convert a shorter recording."), text)
+        text = str(V.too_slow(180.0, 4, [50.0, 50.0, 50.0], 40.0, 30.0, 0.8))
+        self.assertIn("the 3 pieces done took 150 s, the 1 that is left takes 0.7 minutes even at 80% of the time of the fastest of them", text)
+        text = str(V.too_slow(1800.0, 63, [30.0] * 7, 30.0 * 56, 1590.0, 1.0))               # seven pieces done: the whole time of the fastest
+        self.assertIn("the 7 pieces done took 210 s, the 56 that are left take 28.0 minutes at the time of the fastest of them, and 26.5 of the", text)
+        self.assertIsInstance(V.too_slow(180.0, 4, [50.0, 50.0, 50.0], 40.0, 30.0, 0.8), ValueError)
+
+    def test_max_minutes_stays_thirty_and_the_doc_says_how_to_tell_whether_it_is_enough(self):
+        opts = V.BFSVoiceConvert.INPUT_TYPES()["required"]["max_minutes"][1]
+        self.assertEqual((opts["default"], opts["min"], opts["max"]), (30, 1, 180))
+        doc = " ".join((DOCS / "BFSVoiceConvert.md").read_text(encoding="utf-8").split())
+        self.assertIn("**How long it takes.** After the first piece of a long sound the console says how long that piece took and how long all pieces "
+                      "take at that pace, beside `max_minutes`. From the fourth piece on the node looks before every piece whether the pieces that are "
+                      "left fit into the time that is left, each counted at the time of the fastest piece so far (a shorter piece as shorter); while "
+                      "fewer than seven pieces are done, at only four fifths of that time.", doc)
+        self.assertIn("The pieces converted before a stop are not kept.", doc)
+
+
+# ================================================================ release 1.133.0: what was true and untested
+
+class FallbackTest(unittest.TestCase):
+    """ComfyUI's temp folder and its memory are asked for; when they cannot be, the console says so."""
+
+    def test_the_work_files_go_into_comfyuis_temp_folder_and_the_console_says_when_it_cannot_be_asked(self):
+        paths = types.SimpleNamespace(get_temp_directory=lambda: "/comfy/temp", get_output_directory=lambda: "/comfy/output",
+                                      get_input_directory=lambda: "/comfy/input")
+        with mock.patch.dict(sys.modules, {"folder_paths": paths}), contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(V._temp_root(), "/comfy/temp")                                  # the temp folder, not the output folder
+            self.assertEqual(V._comfy_folders(), ("/comfy/input", "/comfy/output"))
+        self.assertEqual(said.getvalue(), "")
+        with mock.patch.dict(sys.modules, {"folder_paths": None}), contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(V._temp_root(), tempfile.gettempdir())
+        text = said.getvalue()
+        self.assertRegex(text, r"^\[BFSNodes\] Voice nodes: ComfyUI's temp folder could not be asked for \((ModuleNotFoundError|ImportError)\(")
+        self.assertTrue(text.endswith(f"); the work files go into '{tempfile.gettempdir()}'.\n"), text)
+
+    def test_memory_is_freed_through_comfyui_and_the_console_says_when_it_cannot_be(self):
+        calls = []
+        management = types.SimpleNamespace(free_memory=lambda amount, device: calls.append((amount, device)), get_torch_device=lambda: "the card")
+        with mock.patch.dict(sys.modules, {"comfy": types.SimpleNamespace(model_management=management), "comfy.model_management": management}), \
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            V._free_memory()
+        self.assertEqual(calls, [(V.MEMORY_TO_FREE, "the card")])
+        self.assertEqual(said.getvalue(), "")
+        self.assertEqual(V.MEMORY_TO_FREE, 4 * 1024 ** 3)
+
+        def no_card(amount, device):
+            raise RuntimeError("no card")
+
+        broken = types.SimpleNamespace(free_memory=no_card, get_torch_device=lambda: "the card")
+        for modules, why in (({"comfy": None, "comfy.model_management": None}, "Error('import of comfy"),
+                             ({"comfy": types.SimpleNamespace(model_management=broken), "comfy.model_management": broken}, "RuntimeError('no card')")):
+            with mock.patch.dict(sys.modules, modules), contextlib.redirect_stdout(io.StringIO()) as said:
+                self.assertIsNone(V._free_memory())                                          # Applio is started all the same
+            text = said.getvalue()
+            self.assertTrue(text.startswith("[BFSNodes] Voice Convert: ComfyUI could not be asked to free memory on the graphics card ("), text)
+            self.assertIn(why, text)
+            self.assertTrue(text.endswith("); Applio is started all the same.\n"), text)
+
+
+class ProcessGroupTest(unittest.TestCase):
+    """On Linux a program is started in a group of its own, and the whole group is ended; on Windows the program."""
+
+    def run_until_too_long(self, system):
+        class Program:
+            pid = 999999999                                                                  # no program has this number
+
+            def __init__(self):
+                self.stdout, self.returncode, self.killed = io.BytesIO(b"working\n"), None, False
+
+            def wait(self, timeout=None):
+                if self.returncode is None:
+                    raise subprocess.TimeoutExpired("program", timeout)
+                return self.returncode
+
+            def poll(self):
+                return self.returncode
+
+            def kill(self):
+                self.killed, self.returncode = True, -9
+
+        programs, started, group, alone = [], [], [], []
+
+        def popen(argv, **kwargs):
+            started.append(kwargs)
+            programs.append(Program())
+            return programs[-1]
+
+        def killpg(pid, sig):
+            group.append((pid, sig))
+            programs[-1].returncode = -9
+
+        ticks = iter(range(1000))
+        with mock.patch.object(V.os, "name", system), mock.patch.object(V.subprocess, "Popen", popen), mock.patch.object(V.os, "killpg", killpg, create=True), \
+                mock.patch.object(V.os, "kill", lambda pid, sig: alone.append((pid, sig))), mock.patch.object(signal, "SIGKILL", 9, create=True), \
+                mock.patch.object(V, "_now", lambda: float(next(ticks))), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(V.TookTooLong):
+                V.run_program(["program"], ".", {}, 0.5, "Voice Convert")
+        self.assertEqual(alone, [])                                                          # never the one program by its number
+        return started[0], group, programs[0]
+
+    def test_on_linux_the_program_gets_a_group_of_its_own_and_the_whole_group_is_ended(self):
+        started, group, program = self.run_until_too_long("posix")
+        self.assertIs(started.get("start_new_session"), True)
+        self.assertEqual(group, [(999999999, 9)])                                            # the group, with whatever the program started
+        self.assertFalse(program.killed)
+        self.assertEqual((started["stdin"], started["stdout"], started["stderr"]), (subprocess.DEVNULL, subprocess.PIPE, subprocess.STDOUT))
+        self.assertNotIn("shell", started)
+
+    def test_on_windows_the_program_is_ended(self):
+        started, group, program = self.run_until_too_long("nt")
+        self.assertNotIn("start_new_session", started)
+        self.assertEqual(group, [])
+        self.assertTrue(program.killed)
+
+
+class ConsoleLinesTest(WithApplio):
+    node = ConvertNodeTest.node
+
+    def test_join_tells_the_console_what_its_report_says(self):
+        s = Scene()
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            _, report = V.BFSVoiceJoin().join(audio(s.converted, 48000), s.pick, audio(s.rest), 0.0, 0.0)
+        self.assertTrue(report.startswith("BFS Voice Join: The new voice was turned "), report)
+        self.assertEqual(said.getvalue(), "[BFSNodes] Voice Join: " + report[len("BFS Voice Join: "):] + "\n")
+
+    def test_convert_ends_with_a_line_that_names_the_voice_file_the_shift_and_the_time(self):
+        self.node(join(quiet(0.5), voice(220, 1.5), quiet(0.5)))
+        self.assertRegex(self.out.getvalue().splitlines()[-1],
+                         r"^\[BFSNodes\] Voice Convert: anna_150e_19800s\.pth, the speech is around 2[12]\d Hz, the new voice around 33\d Hz "
+                         r"\(from the voice's training clips\): 7 semitones up\. \d+\.\d s$")
+
+    def test_the_console_names_both_pieces_of_a_sound_cut_once(self):
+        LongRunTest.small(self)
+
+        def run_piece(x, rate, found, work, k, pieces, whole_rate, **kwargs):
+            return torch.zeros(int(round(x.numel() * 48000 / rate))), 48000, []
+
+        x = join(hiss(2.0, seed=1), quiet(1.0), hiss(2.0, seed=2))
+        pieces = V.plan_pieces(x, SR)
+        self.assertEqual(len(pieces), 2)
+        with mock.patch.object(V, "run_piece", run_piece):
+            self.convert(x)
+        said = [line for line in self.out.getvalue().splitlines() if line.startswith("[BFSNodes] Voice Convert: piece ")]
+        self.assertEqual(said, [f"[BFSNodes] Voice Convert: piece {k} of 2 ({V.stamp(a / SR)}-{V.stamp(b / SR)})" for k, (a, b) in enumerate(pieces, 1)])
+
+
+class ReportEdgesTest(WithApplio):
+    node = ConvertNodeTest.node
+    report_of = ConvertGapsTest.report_of
+
+    def test_two_pieces_with_a_silence_between_them_are_not_listed_as_a_cut(self):
+        LongRunTest.small(self)
+        for pause in (0.25, 0.28):                                                           # a little more than the 0.2 s the two pieces keep of it
+            x = tone_with_clicks(5.0)
+            x[at(2.3):at(2.3 + pause)] = 0.0
+            pieces = V.plan_pieces(x, SR)
+            self.assertEqual(len(pieces), 2, pause)
+            self.assertTrue(0 < pieces[1][0] - pieces[0][1] <= at(0.1), pause)                # they do not meet, by less than a tenth of a second
+            report, _ = self.report_of(x)
+            self.assertNotIn("Cut where there was no silence", report, pause)
+
+
+class ShapeTest(unittest.TestCase):
+    def test_what_is_no_sound_stops_with_a_message(self):
+        expected = "and [batch, channels, samples] with one channel or more is expected."
+        for shape in ((1, 1, 2, 100), (1, 0, 100), (0, 100), (2, 1, 1, 1, 50)):
+            for node in ("BFS Voice Pick", "BFS Voice Video"):
+                text = message(self, V.one_sound, {"waveform": torch.zeros(*shape), "sample_rate": SR}, node)
+                self.assertEqual(text, f"{node}: the audio is no sound this node can use: its waveform has the shape {list(shape)}, {expected}")
+        text = message(self, V.BFSVoicePick().pick, {"waveform": torch.zeros(1, 0, 100), "sample_rate": SR}, 60.0, 1000.0, 35.0)
+        self.assertTrue(text.startswith("BFS Voice Pick: the audio is no sound this node can use"), text)
+
+    def test_one_sound_in_its_usual_shapes_is_taken_as_before(self):
+        for shape, want in (((1, 2, 100), (2, 100)), ((1, 1, 100), (1, 100)), ((2, 100), (2, 100)), ((100,), (1, 100)), ((1, 1, 0), (1, 0))):
+            wave, rate = V.one_sound({"waveform": torch.zeros(*shape), "sample_rate": 44100}, "BFS Voice Join")
+            self.assertEqual((tuple(wave.shape), rate), (want, 44100.0), shape)
+        self.assertEqual(message(self, V.one_sound, {"waveform": torch.zeros(3, 1, 100), "sample_rate": SR}, "BFS Voice Join"),
+                         "BFS Voice Join takes one sound at a time; this is a batch of 3.")
+        self.assertEqual(message(self, V.one_sound, {"waveform": torch.zeros(0, 1, 100), "sample_rate": SR}, "BFS Voice Join"),
+                         "BFS Voice Join: the audio holds no sound (an empty batch).")
+
+
+class WidgetOptionsTest(unittest.TestCase):
+    def test_every_widget_of_the_four_nodes_has_exactly_these_options(self):
+        want = {
+            "BFSVoicePick": {"audio": {}, "pitch_low_hz": {"default": 60.0, "min": 60.0, "max": 1000.0, "step": 5.0, "round": 1.0},
+                             "pitch_high_hz": {"default": 1000.0, "min": 60.0, "max": 1000.0, "step": 5.0, "round": 1.0},
+                             "silence_db": {"default": 35.0, "min": 20.0, "max": 60.0, "step": 1.0}},
+            "BFSVoiceConvert": {"audio": {}, "voice": {"default": ""}, "voice_file": {"default": ""}, "pitch_shift": {"default": "to the new voice"},
+                                "new_voice_hz": {"default": 0.0, "min": 0.0, "max": 1000.0, "step": 1.0}, "semitones": {"default": 0, "min": -24, "max": 24},
+                                "index_rate": {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05}, "protect": {"default": 0.33, "min": 0.0, "max": 0.5, "step": 0.01},
+                                "max_minutes": {"default": 30, "min": 1, "max": 180}},
+            "BFSVoiceJoin": {"converted": {}, "pick": {}, "rest": {}, "voice_gain_db": {"default": 0.0, "min": -12.0, "max": 12.0, "step": 0.5},
+                             "background_gain_db": {"default": 0.0, "min": -60.0, "max": 6.0, "step": 0.5}, "background": {}},
+            "BFSVoiceVideo": {"audio": {}, "folder": {"default": "voice_in"}, "name": {"default": ""}, "output_folder": {"default": "voice_convert"}},
+        }
+        self.assertEqual(set(want), set(V.NODE_CLASS_MAPPINGS))
+        for key, widgets in want.items():
+            types_ = V.NODE_CLASS_MAPPINGS[key].INPUT_TYPES()
+            got = {name: {k: v for k, v in spec[1].items() if k != "tooltip"} for group in types_.values() for name, spec in group.items()}
+            self.assertEqual(got, widgets, key)
+            for name, options in got.items():                                                # and of the same kind: 1 is not 1.0 for a widget
+                self.assertEqual({k: type(v) for k, v in options.items()}, {k: type(v) for k, v in widgets[name].items()}, (key, name))
+
+    def test_the_pick_node_hands_silence_db_on_exactly_as_it_was_set(self):
+        seen = []
+        real = V.pick_voice
+
+        def noted(wave, rate, **settings):
+            seen.append(settings)
+            return real(wave, rate, **settings)
+
+        x, _ = turns()
+        with mock.patch.object(V, "pick_voice", noted), contextlib.redirect_stdout(io.StringIO()):
+            for silence_db in (33.0, 37.5, 25.0, [41.0]):
+                V.BFSVoicePick().pick(audio(x), 65.0, 195.0, silence_db)
+        self.assertEqual(seen, [{"pitch_low_hz": 65.0, "pitch_high_hz": 195.0, "silence_db": v} for v in (33.0, 37.5, 25.0, 41.0)])
+
+
+class MoreEdgesTest(unittest.TestCase):
+    def test_stretches_are_joined_by_whole_samples_also_where_seven_hundredths_of_a_second_is_no_whole_number(self):
+        for sr, closest in ((8001, 560), (22050, 1543), (11025, 771)):                       # 0.07 s is 560.07, 1543.5 and 771.75 samples there
+            self.assertTrue(closest / sr < V.MASK_JOIN_S < (closest + 1) / sr, sr)
+            for gap, joined in ((closest, True), (closest + 1, False)):
+                mask = V.make_mask([(1.0, 2.0), ((2 * sr + gap) / sr, 3.0)], 4 * sr, sr)
+                self.assertEqual(float(mask[2 * sr:2 * sr + gap].min()) == 1.0, joined, (sr, gap))
+                self.assertEqual(float(mask[2 * sr:2 * sr + gap].max()) == 0.0, not joined, (sr, gap))
+
+    def test_a_tenth_of_the_speech_is_counted_in_whole_steps(self):
+        self.assertEqual(len(group_lines((120, 945), (330, 105))), 1)                        # 9.45 s and 1.05 s: a tenth, to the step
+        self.assertEqual(group_lines((120, 946), (330, 105))[1], caution("1.1", 200))        # one step less than a tenth (1.05 s, shown to a tenth)
+        self.assertEqual(len(group_lines((120, 2700), (330, 300))), 1)
+
+    def test_a_run_that_lies_on_a_whole_number_of_hz_has_that_number_neither_below_nor_above_it(self):
+        # 125.8 Hz and 8 semitones are 199.69 Hz: the higher side is far enough only from 200.0 Hz on, and there is no
+        # whole number between 199.5 and 200.0, nor between 200.0 and 200.5
+        self.assertEqual(V.pitch_groups(*stepped((125.8, 3000), (199.5, 300), (200.0, 100), (200.5, 100)))[1], 0.0)
+        runs, hz = stepped((125.8, 3000), (199.5, 300), (200.0, 100), (201.5, 100))          # 201 lies between the last two
+        groups, value = parts_exactly(self, runs, hz)
+        self.assertEqual(value, 201.0)
+        runs, hz = stepped((125.8, 3000), (198.5, 300), (200.0, 200))                        # 199 lies between 198.5 and 200.0
+        groups, value = parts_exactly(self, runs, hz)
+        self.assertEqual(value, 199.0)
+
+    def test_one_group_never_gets_the_word_of_caution_however_little_it_holds(self):
+        self.assertEqual(group_lines((220, 50)), ["One group of pitch: around 220 Hz (220 to 220, 0.5 s)."])
+        self.assertEqual(group_lines((220, 9)), ["One group of pitch: around 220 Hz (220 to 220, 0.1 s)."])
+
+    def test_the_example_in_the_pick_doc_is_a_line_as_the_report_gives_it(self):
+        runs, hz = stepped((220, 100))
+        with mock.patch.object(V, "pitch_groups", lambda runs_, hz_: ([(120.0, 117.0, 123.0, 2.0), (330.0, 321.0, 339.0, 2.0)], 200.0)):
+            report = V.pick_report(seconds=9.0, runs=runs, hz=hz, listed=[], picked_s=1.0, stretches=1, low=60.0, high=1000.0)
+        line = next(line for line in report.splitlines() if line.startswith("Two groups of pitch"))
+        self.assertIn(f"\n   {line}\n", (DOCS / "BFSVoicePick.md").read_text(encoding="utf-8"))
+
+
+class MoreWordsTest(unittest.TestCase):
+    def flat(self, name):
+        return " ".join((ROOT / name).read_text(encoding="utf-8").split())
+
+    def test_the_python_of_applios_windows_installer_is_named_wherever_the_places_are(self):
+        self.assertEqual(V.PYTHON_PLACES, (".venv/bin/python", ".venv/Scripts/python.exe", "env/python.exe"))
+        self.assertIn("| `.venv/bin/python` (Linux), or on Windows `.venv/Scripts/python.exe` or `env/python.exe` (what Applio's own installer makes) "
+                      "| Applio's own Python. |", self.flat("web/js/docs/BFSVoiceConvert.md"))
+        self.assertIn("Applio's Python (`.venv/bin/python`, or on Windows `.venv/Scripts/python.exe` or `env/python.exe`)", self.flat("README.md"))
+
+    def test_the_convert_doc_says_what_applio_keeps_beside_its_folder_and_what_the_report_names(self):
+        doc = self.flat("web/js/docs/BFSVoiceConvert.md")
+        for words in ("One thing is kept: the node has Applio keep its settings file (`config.json`) in a folder `applio-config` beside the Applio folder, "
+                      "not in your home folder, so that settings saved there by another use of Applio change nothing here. Applio makes that folder at "
+                      "its first run; it is small and stays.",
+                      "**What is named.** The report, the messages and the console name the Applio folder, the voice and its files, and the last lines "
+                      "Applio printed. A preview node keeps the text it shows, so a workflow saved after a run can carry the report with these names: "
+                      "look before you pass the workflow on. Applio is started with ComfyUI's environment (what belongs to ComfyUI's own Python is left "
+                      "out), so whatever is set there, access tokens too, is there for Applio."):
+            self.assertIn(words, doc)
+        self.assertEqual(os.path.basename(V.applio_env({}, os.path.join("somewhere", "applio"))["APPLIO_CONFIG_DIR"]), "applio-config")
+
+    def test_the_version_is_the_one_of_this_release_in_all_three_test_files(self):
+        self.assertIn('version = "1.133.0"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        for name in ("test_bfs_voice_tone.py", "test_bfs_voice_dataset.py"):
+            text = (ROOT / "tests" / name).read_text(encoding="utf-8")
+            self.assertIn('version = "1.133.0"', text, name)
+            self.assertNotIn('version = "1.132.0"', text, name)
+
+
+# ================================================================ release 1.133.0, the fix round: the video node
+
+def comfy_joins(answers):
+    """The answers of a node that ran once per list item, joined as ComfyUI joins them (execution.py,
+    get_output_from_returns): the keys of the first answer, and under each key what every answer has there."""
+    uis = [answer["ui"] for answer in answers if "ui" in answer]
+    return {k: [y for x in uis for y in x[k]] for k in uis[0].keys()}
+
+
+def comfy_runs(node, inputs):
+    """A node run as ComfyUI runs it over lists: once per item, a list that is too short repeating its last item."""
+    count = max(len(v) for v in inputs.values())
+    return [getattr(node, node.FUNCTION)(**{k: v[i if len(v) > i else -1] for k, v in inputs.items()}) for i in range(count)]
+
+
+class VideoAnswersTest(WithVideoFolders):
+    """ComfyUI joins what the node answers for each file of a folder: every answer has the same keys."""
+
+    def test_a_sound_file_between_two_videos_leaves_answers_that_comfyui_can_join(self):
+        for name in ("a_talk.mp4", "c_talk.mp4"):
+            make_video(os.path.join(self.folder, name))
+        tone = audio(burst(0.2, 1.0), 44100)
+        with self.stand_in("good", self.good()):
+            answers = comfy_runs(V.BFSVoiceVideo(), {"audio": [tone] * 3, "folder": ["videos_in"], "name": ["a_talk.mp4", "b_speech.wav", "c_talk.mp4"],
+                                                     "output_folder": ["voice_convert"]})
+        ui = comfy_joins(answers)                                                # KeyError here when one answer lacks a key of the first
+        shown = [{"filename": f"{n}_new_voice.mp4", "subfolder": "voice_convert", "type": "output"} for n in ("a_talk", "c_talk")]
+        self.assertEqual(ui, {"images": shown, "animated": [True, False, True]})
+        self.assertEqual([a["result"] for a in answers], [(os.path.join(self.written, "a_talk_new_voice.mp4"),), ("",),
+                                                          (os.path.join(self.written, "c_talk_new_voice.mp4"),)])
+
+    def test_every_answer_has_the_same_two_keys_whatever_it_shows_and_they_join_in_any_order(self):
+        import itertools
+        make_video(os.path.join(self.folder, "clip.mp4"))
+        tone = burst(0.2, 1.0)
+        with self.stand_in("good", self.good()):
+            kinds = {"a sound file": self.write(tone, name="speech.wav"),
+                     "a video in the output folder": self.write(tone),
+                     "a video outside the output folder": self.write(tone, output_folder=os.path.join(self.root, "elsewhere"))}
+        for kind, answer in kinds.items():
+            self.assertEqual(list(answer), ["ui", "result"], kind)
+            self.assertEqual(list(answer["ui"]), ["images", "animated"], kind)
+            self.assertIsInstance(answer["ui"]["images"], list, kind)
+            flags = answer["ui"]["animated"]
+            self.assertEqual((type(flags), len(flags), type(flags[0])), (tuple, 1, bool), kind)       # one yes or no for each answer, as ComfyUI's own nodes give it
+            self.assertEqual(flags[0], bool(answer["ui"]["images"]), kind)       # shown as a video only when there is one to show
+        self.assertEqual([len(a["ui"]["images"]) for a in kinds.values()], [0, 1, 0])
+        for order in itertools.permutations(kinds.values()):
+            ui = comfy_joins(order)
+            self.assertEqual(ui["images"], kinds["a video in the output folder"]["ui"]["images"])
+            self.assertEqual(sorted(ui["animated"]), [False, False, True])
+        self.assertEqual(comfy_joins([kinds["a sound file"]]), {"images": [], "animated": [False]})    # nothing to show, and no key is missing
+
+
+class VideoLengthTest(WithVideoFolders):
+    """The new sound is held against the length of the video's own sound track, never against the length of the file."""
+
+    def test_the_length_is_the_sound_tracks_own_also_when_the_picture_is_longer(self):
+        tone = burst(0.2, 1.5)
+        for name in ("short.mp4", "short.mov", "short.mkv", "short.webm"):
+            path = os.path.join(self.folder, name)
+            make_video(path, seconds=3.0, sound=True, sound_seconds=1.5)         # three seconds of picture, one and a half of sound
+            times = V.video_times(path, V.VIDEO_KINDS[os.path.splitext(name)[1]])
+            self.assertAlmostEqual(times["seconds"], 1.5, delta=0.01, msg=name)
+            with self.stand_in("good", self.good("good" + os.path.splitext(name)[1])):
+                self.assertEqual(self.write(tone, name=name)["result"], (os.path.join(self.written, name.replace(".", "_new_voice.")),), name)
+                self.assertEqual(message(self, self.write, burst(0.2, 3.0), name=name),
+                                 "BFS Voice Video: the sound is 3.0 s long and the video's sound 1.5 s. It is not this video's sound.", name)
+
+    def test_a_sound_up_to_one_second_longer_or_shorter_is_taken_and_no_more(self):
+        make_video(os.path.join(self.folder, "talk.mp4"), seconds=1.5, sound=True)
+        make_video(os.path.join(self.folder, "mute.mkv"), seconds=1.5)
+        for name, its in (("talk.mp4", "the video's sound"), ("mute.mkv", "the video")):
+            for seconds, taken in ((0.6, True), (2.4, True), (0.4, False), (2.6, False)):
+                with self.stand_in("good", self.good("good" + os.path.splitext(name)[1])):
+                    if taken:
+                        self.assertTrue(self.write(burst(0.1, seconds), name=name)["result"][0].endswith(os.path.splitext(name)[1]), (name, seconds))
+                    else:
+                        self.assertEqual(message(self, self.write, burst(0.1, seconds), name=name),
+                                         f"BFS Voice Video: the sound is {seconds:.1f} s long and {its} 1.5 s. It is not this video's sound.")
+        self.assertEqual(V.VIDEO_SLACK_S, 1.0)
+
+    def test_a_file_that_states_no_length_is_measured(self):
+        class OnlyWritten:                                                       # a file that cannot be gone back in, as a pipe: nothing is filled in at the end
+            def __init__(self, path):
+                self.fh = open(path, "wb")
+
+            def write(self, data):
+                return self.fh.write(data)
+
+        for name, sound, its in (("piped.mkv", True, "the video's sound"), ("piped.webm", True, "the video's sound"), ("mute.mkv", False, "the video")):
+            path = os.path.join(self.folder, name)
+            target = OnlyWritten(path)
+            make_video(target, seconds=3.0 if sound else 1.5, sound=sound, sound_seconds=1.5, inside="matroska")
+            target.fh.close()
+            times = V.video_times(path, "matroska")
+            self.assertAlmostEqual(times["seconds"], 1.5, delta=0.11 if not sound else 0.01, msg=name)     # of a picture the last one's own time is not counted
+            with self.stand_in("good", self.good("good" + os.path.splitext(name)[1])):
+                self.assertIn("_new_voice", self.write(burst(0.2, 1.5), name=name)["result"][0])
+                self.assertEqual(message(self, self.write, burst(0.2, 60.0, sr=8000), name=name, sr=8000),
+                                 f"BFS Voice Video: the sound is 60.0 s long and {its} 1.5 s. It is not this video's sound.", name)
+
+    def test_a_length_that_cannot_be_found_stops_the_run(self):
+        make_video(os.path.join(self.folder, "clip.mp4"), sound=True)
+        real = V.video_times
+        for sound, its in ((True, "the video's sound"), (False, "the video")):
+            def times(path, read_as, sound=sound):
+                return {**real(path, read_as), "seconds": None, "sound": sound}
+
+            with self.stand_in("good", self.good()) as calls, mock.patch.object(V, "video_times", times):
+                text = message(self, self.write, burst(0.2, 1.0))
+            self.assertEqual(text, f"BFS Voice Video: how long {its} is could not be read from 'clip.mp4', so the node cannot tell whether the sound is "
+                                   "this video's. Nothing was written.")
+            self.assertEqual(calls, [])                                          # ffmpeg was not started
+        self.assertEqual(self.left_behind(), [])
+        self.assertFalse(os.path.exists(self.written))
+
+    def test_a_track_is_measured_from_its_first_packet_to_the_end_of_its_last(self):
+        packet = lambda pts, duration: types.SimpleNamespace(pts=pts, duration=duration)
+        seen = (None, None)
+        for pts, duration, want in ((None, 0, (None, None)),                     # the empty packet at the end has no time
+                                    (1000, 20, (1000, 1020)), (1020, 20, (1000, 1040)),
+                                    (980, 20, (980, 1040)),                      # pictures need not come in the order they are shown in
+                                    (1040, None, (980, 1040)), (1040, 0, (980, 1040)),     # a packet that does not say how long it is ends where it begins
+                                    (None, 20, (980, 1040)), (1100, 5, (980, 1105))):
+            seen = V.stretch(seen, packet(pts, duration))
+            self.assertEqual(seen, want, (pts, duration))
+        self.assertEqual(V.stretch((None, None), packet(0, 480)), (0, 480))      # a time of 0 is a time
+        path = os.path.join(self.folder, "late.mkv")
+        make_video(path, seconds=3.0, sound=True, sound_seconds=1.0, sound_from=1.5)     # the sound track begins a second and a half after the picture
+        times = V.video_times(path, "matroska")
+        self.assertAlmostEqual(times["seconds"], 1.0, delta=0.01)
+        self.assertAlmostEqual(times["sound_start"] - times["file_start"], 1.5, delta=0.01)
+
+    def test_time_missing_inside_the_sound_track_counts_in_its_length(self):
+        tone = burst(0.2, 3.0)                                                   # as long as the samples of the track
+        for ending in (".mkv", ".webm"):                                         # (in an mp4 or mov PyAV's writer closes such a hole in PCM)
+            for missing, taken in ((0.6, True), (1.5, False)):
+                name = f"gap_{int(missing * 10)}{ending}"
+                path = os.path.join(self.folder, name)
+                make_video(path, seconds=4.0, sound=True, sound_seconds=3.0, sound_gap=(1.5, missing))     # the time stamps jump after 1.5 s
+                self.assertAlmostEqual(look(path)["seconds"], 3.0, delta=0.001, msg=name)                  # 3 s of samples, read without a gap
+                self.assertAlmostEqual(V.video_times(path, V.VIDEO_KINDS[ending])["seconds"], 3.0 + missing, delta=0.01, msg=name)
+                with self.stand_in("good", self.good("good" + ending)):
+                    if taken:                                                    # within the one second: written, the sound early after the hole
+                        self.assertEqual(self.write(tone, name=name)["result"], (os.path.join(self.written, name.replace(".", "_new_voice.")),), name)
+                    else:
+                        self.assertEqual(message(self, self.write, tone, name=name),
+                                         f"BFS Voice Video: the sound is 3.0 s long and the video's sound {3.0 + missing:.1f} s. It is not this "
+                                         "video's sound.", name)
+
+
+class VideoEdgesTest(WithVideoFolders):
+    """What the first build left open, each as it now behaves."""
+
+    def test_a_whole_file_is_not_taken_when_ffmpeg_ended_with_an_error(self):
+        make_video(os.path.join(self.folder, "clip.mp4"))
+        with self.stand_in("good, then fail", self.good()):
+            text = message(self, self.write, burst(0.2, 1.0))
+        self.assertEqual(text, "BFS Voice Video: ffmpeg wrote no video (it ended with code 1). Its last lines:\nstand-in ffmpeg: good, then fail\n"
+                               "the last picture could not be written")
+        self.assertEqual(self.left_behind(), [])
+        self.assertEqual(os.listdir(self.written), [])
+
+    def test_capitals_in_the_name_stay_and_the_ending_is_written_in_small_letters(self):
+        make_video(os.path.join(self.folder, "My SHOT.MP4"))
+        with self.stand_in("good", self.good()) as calls:
+            result = self.write(burst(0.2, 1.0), name="My SHOT.MP4")
+        self.assertEqual(result["result"], (os.path.join(self.written, "My SHOT_new_voice.mp4"),))
+        self.assertEqual(os.listdir(self.written), ["My SHOT_new_voice.mp4"])
+        self.assertEqual(calls[0]["read_as"], "mov")
+        self.assertTrue(calls[0]["out"].endswith(".mp4"), calls[0]["out"])
+
+    def test_spaces_and_quotes_around_what_was_typed_are_taken_off(self):
+        make_video(os.path.join(self.folder, "clip.mp4"))
+        with self.stand_in("good", self.good()):
+            result = self.write(burst(0.2, 1.0), name='  "clip.mp4" ', folder=" 'videos_in'  ", output_folder='"voice_convert" ')
+        self.assertEqual(result["result"], (os.path.join(self.written, "clip_new_voice.mp4"),))
+
+    def test_a_name_is_looked_up_in_comfyuis_folder_and_a_full_path_or_the_home_folder_is_used_as_it_is(self):
+        base = os.path.join(self.root, "base")
+        home = os.path.expanduser("~")
+        self.assertNotEqual(home, "~")
+        self.assertEqual(V.in_folder("voice_in", base), os.path.join(base, "voice_in"))
+        self.assertEqual(V.in_folder(os.path.join("a", "b"), base), os.path.join(base, "a", "b"))
+        self.assertEqual(V.in_folder(os.path.join(self.root, "elsewhere"), base), os.path.join(self.root, "elsewhere"))
+        self.assertEqual(V.in_folder("~", base), os.path.abspath(home))
+        self.assertEqual(V.in_folder(os.path.join("~", "made_up"), base), os.path.join(os.path.abspath(home), "made_up"))
+        self.assertEqual(V.in_folder(os.path.join("..", "made_up"), base), os.path.join(self.root, "made_up"))    # leads out, as the doc says
+        self.assertEqual((V.in_folder("", base), V.in_folder("  ", base), V.in_folder(None, base)), ("", "", ""))
+
+    def test_the_folder_of_the_video_is_known_under_another_name_too(self):
+        make_video(os.path.join(self.folder, "clip.mp4"))
+        refused = "BFS Voice Video: output_folder is the folder the video is in"
+        link = os.path.join(self.root, "another_way_in")
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(self.folder, link)                            # needs no rights of its own, unlike a link
+            self.addCleanup(lambda: os.path.lexists(link) and os.rmdir(link))
+        else:
+            os.symlink(self.folder, link)
+            self.addCleanup(lambda: os.path.lexists(link) and os.unlink(link))
+        self.assertTrue(os.path.isfile(os.path.join(link, "clip.mp4")))
+        with self.stand_in("good", self.good()) as calls:
+            self.assertIn(refused, message(self, self.write, burst(0.2, 1.0), output_folder=link))
+            if os.name == "nt":                                                  # capitals make no other folder there
+                self.assertIn(refused, message(self, self.write, burst(0.2, 1.0), output_folder=self.folder.swapcase()))
+                with mock.patch.object(V.os.path, "realpath", os.path.abspath):  # a drive that cannot say how its folders are written
+                    self.assertIn(refused, message(self, self.write, burst(0.2, 1.0), output_folder=self.folder.swapcase()))
+        self.assertEqual(calls, [])
+        self.assertEqual(sorted(os.listdir(self.folder)), ["clip.mp4"])
+
+    def test_a_video_on_another_drive_than_the_output_folder_is_written_and_not_shown(self):
+        make_video(os.path.join(self.folder, "clip.mp4"))
+
+        def other_drives(paths):
+            raise ValueError("Paths don't have the same drive")
+
+        with self.stand_in("good", self.good()), mock.patch.object(V.os.path, "commonpath", other_drives):
+            result = self.write(burst(0.2, 1.0))
+        self.assertEqual(result, {"ui": {"images": [], "animated": (False,)}, "result": (os.path.join(self.written, "clip_new_voice.mp4"),)})
+        self.assertTrue(os.path.isfile(result["result"][0]))
+
+    def test_more_than_two_channels_are_written_as_their_average(self):
+        make_video(os.path.join(self.folder, "clip.mp4"))
+        tone = burst(0.0, 1.0)                                                   # 0.8 at its loudest
+        for sound, channels, peak in ((torch.stack([tone, torch.zeros_like(tone), torch.zeros_like(tone)]), 1, 0.8 / 3),
+                                      (torch.stack([tone, torch.zeros_like(tone)]), 2, 0.8), (tone, 1, 0.8)):
+            with self.stand_in("good", self.good()):
+                self.write(sound)
+            self.assertEqual(self.seen()["channels"], channels, sound.shape)
+            self.assertAlmostEqual(self.seen()["peak"], peak, delta=0.001, msg=sound.shape)
+        self.assertEqual(self.out.getvalue().count("full scale"), 0)
+
+    def test_a_sound_above_full_scale_is_turned_down_and_the_console_says_by_how_much(self):
+        make_video(os.path.join(self.folder, "clip.mp4"))
+        tone = burst(0.0, 1.0)
+        with self.stand_in("good", self.good()):
+            self.write(torch.stack([2.0 * tone, 0.5 * tone]))                   # 1.6 at its loudest: 4.1 dB above full scale
+        lines = self.out.getvalue().splitlines()
+        self.assertIn("[BFSNodes] Voice Video: the sound goes above full scale: the whole of it is turned down by 4.1 dB, all channels alike.", lines)
+        self.assertAlmostEqual(self.seen()["peak"], 1.0, delta=0.001)
+        self.assertTrue(lines[-1].startswith("[BFSNodes] Voice Video: wrote "), lines[-1])
+        with self.stand_in("good", self.good()):
+            self.write(1.25 * tone)                                             # exactly full scale: nothing to say
+        self.assertEqual(self.out.getvalue().count("full scale"), 1)
+
+    def test_a_file_that_has_the_hidden_name_already_is_neither_removed_nor_taken(self):
+        make_video(os.path.join(self.folder, "clip.mp4"))
+        os.makedirs(self.written)
+        mine = os.path.join(self.written, ".bfs_voice_video_" + "01" * 8 + ".mp4")
+        real = os.urandom
+        drawn = lambda n: bytes([1]) * 8 if n == 8 else real(n)                  # the eight bytes of the name that is there
+        for holds in ("a file of the user's", "a whole video"):
+            if holds == "a whole video":
+                shutil.copyfile(self.good(), mine)
+            else:
+                with open(mine, "w") as fh:
+                    fh.write("mine")
+            before = sha(mine)
+            with self.stand_in("good", self.good()) as calls, mock.patch.object(V.os, "urandom", drawn):
+                text = message(self, self.write, burst(0.2, 1.0))
+            self.assertEqual(text, f"BFS Voice Video: a file with the name drawn for the unfinished video is already there ('{mine}'). It was not "
+                                   "touched and nothing was written. Queue again.", holds)
+            self.assertEqual(calls, [], holds)                                   # ffmpeg was not started
+            self.assertEqual(sha(mine), before, holds)                           # neither removed, nor written over, nor given the video's name
+            self.assertEqual(os.listdir(self.written), [os.path.basename(mine)], holds)
+            self.assertEqual(os.listdir(self.temp) if os.path.isdir(self.temp) else [], [], holds)
+        with self.stand_in("good", self.good()):                                 # with another name drawn, the video is written beside it
+            self.assertEqual(self.write(burst(0.2, 1.0))["result"], (os.path.join(self.written, "clip_new_voice.mp4"),))
+        self.assertEqual(sorted(os.listdir(self.written)), [os.path.basename(mine), "clip_new_voice.mp4"])
+
+    def test_a_half_written_file_that_cannot_be_removed_does_not_hide_the_error_or_the_cancel(self):
+        make_video(os.path.join(self.folder, "clip.mp4"))
+        real = os.remove
+
+        def held(path, *args, **kwargs):                                         # another program has the file open
+            if os.path.basename(path).startswith(".bfs_voice_video_"):
+                raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+            return real(path, *args, **kwargs)
+
+        with self.stand_in("garbage") as calls, mock.patch.object(V.os, "remove", held):
+            text = message(self, self.write, burst(0.2, 1.0))
+        self.assertTrue(text.startswith("BFS Voice Video: ffmpeg wrote no video (it ended with code 0). Its last lines:\n"), text)     # the real error
+        part = calls[0]["out"]
+        said = [line for line in self.out.getvalue().splitlines() if "could not be removed" in line]
+        self.assertEqual(len(said), 1)
+        self.assertTrue(said[0].startswith(f"[BFSNodes] Voice Video: the unfinished file '{part}' could not be removed ("), said[0])
+        self.assertTrue(said[0].endswith("). Delete it by hand."), said[0])
+        self.assertEqual(os.listdir(self.temp), [])                              # the work folder went all the same
+        self.assertEqual(os.listdir(self.written), [os.path.basename(part)])
+
+        class Interrupted(BaseException):
+            pass
+
+        checks = []
+
+        def check():
+            checks.append(1)
+            if len(checks) >= 3:
+                raise Interrupted()
+
+        with self.stand_in("hang"), mock.patch.object(V, "_check_interrupt", check), mock.patch.object(V.os, "remove", held):
+            with self.assertRaises(Interrupted):                                 # the cancel, not an error about the file
+                self.write(burst(0.2, 1.0))
+        self.assertEqual(os.listdir(self.temp), [])
+        good = self.good()
+
+        def no_rename(src, dst):
+            raise OSError("the drive is full")
+
+        def nothing_goes(path, *args, **kwargs):
+            raise PermissionError(13, "held")
+
+        with self.stand_in("good", good), mock.patch.object(V.os, "replace", no_rename), mock.patch.object(V.os, "remove", nothing_goes):
+            text = message(self, self.write, burst(0.2, 1.0))
+        self.assertTrue(text.startswith("BFS Voice Video: the new video could not be given its name ('"), text)     # said as before, whatever stays
+
+    def test_an_output_folder_that_cannot_be_made_is_said_in_the_nodes_words(self):
+        make_video(os.path.join(self.folder, "clip.mp4"))
+        taken = os.path.join(self.output, "taken")
+        with open(taken, "w") as fh:
+            fh.write("a file, not a folder")
+        for output_folder in ("taken", os.path.join("taken", "below")):
+            with self.stand_in("good", self.good()) as calls:
+                text = message(self, self.write, burst(0.2, 1.0), output_folder=output_folder)
+            self.assertTrue(text.startswith(f"BFS Voice Video: the output folder '{os.path.join(self.output, output_folder)}' could not be made ("), text)
+            self.assertTrue(text.endswith(")."), text)
+            self.assertEqual(calls, [])
+        self.assertEqual(os.listdir(self.output), ["taken"])
+        self.assertEqual(self.left_behind(), ["taken"])
+
+    def test_a_console_that_cannot_show_a_letter_of_the_name_stops_nothing(self):
+        name = "snow ☃.mp4"                                                  # a letter cp1252 does not have
+        make_video(os.path.join(self.folder, name))
+        raw = io.BytesIO()
+        narrow = io.TextIOWrapper(raw, encoding="cp1252", errors="strict", newline="\n")
+        with self.stand_in("good", self.good()), contextlib.redirect_stdout(narrow):
+            result = self.write(burst(0.2, 1.0), name=name)
+            passed = self.write(burst(0.2, 1.0), name="snow ☃.wav")
+            narrow.flush()
+        self.assertEqual(result["result"], (os.path.join(self.written, "snow ☃_new_voice.mp4"),))
+        self.assertTrue(os.path.isfile(result["result"][0]))
+        self.assertEqual(passed["result"], ("",))
+        said = raw.getvalue().decode("cp1252")
+        self.assertIn("snow \\u2603_new_voice.mp4 (1.0 s of sound, picture copied, ", said)      # the letter written out
+        self.assertIn("[BFSNodes] Voice Video: 'snow \\u2603.wav' is a sound file", said)
+        with contextlib.redirect_stdout(io.StringIO()) as wide:
+            V.say("snow ☃")
+        self.assertEqual(wide.getvalue(), "snow ☃\n")                        # a console that can show it gets it as it is
+
+    def test_a_name_may_hold_a_colon_or_a_backslash_where_the_system_takes_them_for_letters(self):
+        for name in ("clip.mp4", "my clip (2).mp4", "-y.mp4", "..clip.mp4"):
+            self.assertTrue(V.file_name(name, windows=True) and V.file_name(name, windows=False), name)
+        for name in ("", ".", "..", "sub/clip.mp4", "/clip.mp4"):
+            self.assertFalse(V.file_name(name, windows=True) or V.file_name(name, windows=False), name)
+        for name in ("talk: part 1.mp4", "C:clip.mp4", "sub\\clip.mp4", "..\\clip.mp4", "clip.mp4:other"):
+            self.assertFalse(V.file_name(name, windows=True), name)
+            self.assertTrue(V.file_name(name, windows=False), name)             # a recording made on Linux may be called so
+        self.assertEqual(V.file_name("talk: part 1.mp4"), os.name != "nt")       # by itself it asks the system it runs on
+        self.assertFalse(V.bare("talk: part 1"))                                 # the name of a voice keeps its own rule on every system
+        if os.name != "nt":                                                      # and such a recording is written
+            name = "talk: part 1.mp4"
+            make_video(os.path.join(self.folder, name))
+            with self.stand_in("good", self.good()):
+                self.assertEqual(self.write(burst(0.2, 1.0), name=name)["result"], (os.path.join(self.written, "talk: part 1_new_voice.mp4"),))
+        else:
+            self.assertIn("without a folder and without a colon;", message(self, self.write, burst(0.2, 1.0), name="talk: part 1.mp4"))
+
+    def test_on_windows_only_a_program_file_in_a_folder_of_path_is_ffmpeg(self):
+        first, second, here = (os.path.join(self.root, n) for n in ("bin_first", "bin_second", "started_in"))
+
+        def put(folder, name):
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, name)
+            with open(path, "w") as fh:
+                fh.write("")
+            os.chmod(path, 0o755)
+            return path
+
+        def found(path, system):
+            with mock.patch.dict(os.environ, {"PATH": path}), mock.patch.object(V.os, "name", system):
+                return V._ffmpeg()
+
+        both = os.pathsep.join([first, second])
+        back = os.getcwd()
+        with mock.patch.dict(sys.modules, {"imageio_ffmpeg": None}):             # the package is not installed
+            put(first, "ffmpeg.bat"), put(first, "ffmpeg.cmd")                   # a wrapper comes first on PATH
+            self.assertEqual(found(both, "nt"), "")                              # a batch file is never the program
+            exe = put(second, "ffmpeg.exe")
+            self.assertEqual(found(both, "nt"), exe)                             # the program file further along is
+            self.assertEqual(found(os.pathsep.join([first, f'"{second}"']), "nt"), exe)
+            put(here, "ffmpeg.exe"), put(here, "ffmpeg")
+            os.chdir(here)
+            try:
+                for path in ("", ".", os.pathsep, os.pathsep.join([".", first])):
+                    self.assertEqual(found(path, "nt"), "", path)                # the folder ComfyUI was started in is not looked in
+                    self.assertEqual(found(path, "posix"), "", path)
+                self.assertEqual(found(here, "nt"), os.path.join(here, "ffmpeg.exe"))     # unless PATH names it
+            finally:
+                os.chdir(back)
+            self.assertEqual(found(both, "posix"), "")                           # elsewhere the program is called ffmpeg
+            unix = put(second, "ffmpeg")
+            self.assertEqual(found(both, "posix"), unix)
+        package = lambda path: types.SimpleNamespace(get_ffmpeg_exe=lambda: path)
+        with mock.patch.dict(sys.modules, {"imageio_ffmpeg": package(os.path.join(first, "ffmpeg.bat"))}):
+            self.assertEqual(found(first, "nt"), "")                             # nor is a batch file the package names
+            self.assertEqual(found(first, "posix"), os.path.join(first, "ffmpeg.bat"))
+        put(first, "ffmpeg-win-x86_64.EXE")                                      # the package's program is a file that is there
+        with mock.patch.dict(sys.modules, {"imageio_ffmpeg": package(os.path.join(first, "ffmpeg-win-x86_64.EXE"))}):
+            self.assertEqual(found(first, "nt"), os.path.join(first, "ffmpeg-win-x86_64.EXE"))
+
+
+class VideoWordsOfTheFixTest(unittest.TestCase):
+    def flat(self, name):
+        return " ".join((ROOT / name).read_text(encoding="utf-8").split())
+
+    def test_the_video_doc_says_what_the_first_build_left_unsaid(self):
+        doc = self.flat("web/js/docs/BFSVoiceVideo.md")
+        for words in ("A video that does not begin at 0 comes back beginning at 0, or a few hundredths of a second after it; the sound moves with the picture.",
+                      "What else a file holds can be lost or changed without a word: the language noted for the sound track is lost, and files attached "
+                      "to an mkv (fonts, a cover) are not kept as they were.",
+                      "The length is the sound track's own, not the file's: a track that starts late, or ends before the picture does, counts as long as it "
+                      "is. A video whose length cannot be read from the file stops the run too. What the node cannot see is time missing inside the "
+                      "video's sound track (the sound dropped out for a moment while recording, as in some screen recordings and saved streams): the "
+                      "sound that was read has no gap there, so from that place on the new sound comes early by as much as is missing, and when more "
+                      "than a second is missing in all, the run stops and says the sound is not this video's.",
+                      "with the video's ending in small letters (`SHOT.MP4` gives `SHOT_new_voice.mp4`)",
+                      "256 kbit/s are asked for; as AAC a sound of one channel, or at a low sample rate, gets less. One or two channels are kept; more are written "
+                      "as one, the average of them. AAC takes only certain sample rates: a sound at another one is brought to the nearest of them "
+                      "(40000 Hz to 44100, anything above 96000 to 96000).",
+                      "A sound that goes above full scale is turned down as a whole, just far enough, all channels alike, and the console says by how much.",
+                      "An m4v that holds HEVC is not written: ffmpeg's writer for m4v does not take it, and the run stops with ffmpeg's own words. Give "
+                      "such a file the ending mp4.",
+                      "On Linux and macOS a name may hold a colon or a backslash; on Windows neither.",
+                      "On Windows only a program file counts (`ffmpeg.exe`), not a batch file (`ffmpeg.bat`, `ffmpeg.cmd`): Windows runs a batch file "
+                      "through its command line, which would read signs in a folder name as commands. The folder ComfyUI was started in is not looked in. "
+                      "What the package names counts only as the full path of a file that is there.",
+                      "a path from the home folder (`~`) and a name with `..` in it lead out of ComfyUI's folders as well, and on Windows a full path can "
+                      "name a folder on another machine (`\\\\machine\\folder`), which ComfyUI's machine then goes to.",
+                      "the node makes that folder, and the folders above it, when they are not there. It cannot replace or change a file that is there, "
+                      "and the only file it writes is a video under the name `NAME_new_voice`.",
+                      "Three things can stay behind, to be deleted by hand: folders the node made for a run that then failed; the file under the other "
+                      "name, when another program held it open (the console names it then) or when ComfyUI itself was ended while ffmpeg wrote; and an "
+                      "empty file under the final name, when the finished video could not be given that name and the empty file could not be removed "
+                      "either."):
+            self.assertIn(words, doc)
+        for gone in ("Every picture is copied with its time", "at 256 kbit/s", "it writes nothing but a video", "leaves no half-written video. ",
+                     "Two things can stay behind", "asked for; a sound of one channel"):
+            self.assertNotIn(gone, doc)
+        self.assertIn("as `voice_convert/NAME_new_voice` with the video's ending in small letters.", self.flat("README.md"))
+        self.assertIn("Sound and picture stay together, also when the video's own sound track starts later than its picture. Where that sound track "
+                      "has time missing inside it, the new sound comes early from there on.", self.flat("README.md"))
+
+    def test_the_convert_doc_and_the_readme_claim_of_the_early_stop_what_the_node_does(self):
+        doc = self.flat("web/js/docs/BFSVoiceConvert.md")
+        self.assertIn("From the fourth piece on the node looks before every piece whether the pieces that are left fit into the time that is left, each "
+                      "counted at the time of the fastest piece so far (a shorter piece as shorter); while fewer than seven pieces are done, at only four "
+                      "fifths of that time. When they do not fit, it starts no further piece and stops there, and names a value to set when there is one: "
+                      "what all pieces take at the pace so far, and a quarter more, up to 180, the most `max_minutes` can be set to. Both are judged from "
+                      "the pieces that are done, and both can be wrong. If the pieces to come are faster than every piece so far, a run that would have "
+                      "fitted is stopped. If they are longer than the pieces done, the stop can come late or not at all, and the value named can be too "
+                      "low: the next run may then stop again, or work to the end of `max_minutes`. A sound of fewer than four pieces is never stopped "
+                      "early. The pieces converted before a stop are not kept.", doc)
+        self.assertEqual((V.STOP_FROM_PIECE, V.STOP_PACE, V.STOP_FULL_FROM_PIECE, V.STOP_MORE), (4, 0.8, 8, 1.25))     # the fourth piece, four fifths, the eighth, a quarter more
+        self.assertEqual(V.CONVERT_LIMITS["max_minutes"][1], 180)                # the most max_minutes can be set to, as the doc says
+        readme = self.flat("README.md")
+        self.assertIn("from the fourth piece on it stops early when, judged by the pieces done, `max_minutes` is not enough, and names an estimate of the "
+                      "value to set, when one can be set.", readme)
+        self.assertIn("BFS Voice Join stops when `rest` holds sound about as loud as the picked voice where that voice was picked (the vocals of the "
+                      "separation node connected by mistake, for example); BFS Voice Pick's own `rest` is silent there.", readme)
+        for name, text in (("the doc", doc), ("the README", readme)):
+            for gone in ("cannot be done in the time that is left", "names the value to set", "cannot be enough", "is not what the BFS Voice Pick of its",
+                         "with a better one", "before the eighth piece", "it stops at once"):
+                self.assertNotIn(gone, text, name)
+
+
+# ================================================================ release 1.133.0, the fix round: the early stop of a long conversion
+
+class ForecastRulesTest(WithApplio):
+    """The three rules of the early stop, each by a run that only the rule as it is gets right."""
+
+    paced, bursts = ForecastTest.paced, ForecastTest.bursts
+
+    def needed(self, x, times, pace=None):
+        """What convert_voice holds against the time that is left, before the piece after the `times` done."""
+        sizes = [b - a for a, b in (V.handed(piece, len(x), SR) for piece in V.plan_pieces(x, SR))]
+        pace = (V.STOP_PACE if len(times) < V.STOP_FULL_FROM_PIECE - 1 else 1.0) if pace is None else pace
+        return pace * V.least_seconds(times, sizes[:len(times)], sizes[len(times):])
+
+    def test_the_time_needed_is_held_against_the_time_that_is_left_not_against_the_whole(self):
+        LongRunTest.small(self)
+        x = self.bursts(6)
+        given_ = self.paced([50.0] * 6)
+        text = message(self, self.convert, x, max_seconds=260.0)
+        need = self.needed(x, [50.0] * 3)
+        self.assertTrue(110.0 < need < 260.0, need)                              # more than the 110 s that are left, less than the whole of max_minutes
+        self.assertTrue(text.startswith("BFS Voice Convert: stopped before piece 4 of 6, because by the pieces done the time is not enough: the 3 pieces "
+                                        f"done took 150 s, the 3 that are left take {need / 60:.1f} minutes even at 80% of the time of the fastest of them, "
+                                        "and 1.8 of the 4.33333 minutes (max_minutes) are left. The pieces converted so far are not kept. "), text)
+        self.assertEqual(given_, [260.0, 210.0, 160.0])                          # the fourth piece was not started
+        self.assertEqual(self.applio.left_in_temp(), [])
+
+    def test_the_stop_is_tried_before_every_piece_from_the_fourth_on_not_once(self):
+        LongRunTest.small(self)
+        x = self.bursts(8)
+        given_ = self.paced([20.0, 20.0, 20.0, 60.0, 60.0, 60.0, 60.0, 60.0])   # fast at first, then slow
+        text = message(self, self.convert, x, max_seconds=200.0)
+        self.assertLessEqual(self.needed(x, [20.0] * 3), 140.0)                  # before the fourth piece all still fits
+        self.assertLessEqual(self.needed(x, [20.0] * 3 + [60.0]), 80.0)          # and before the fifth
+        self.assertGreater(self.needed(x, [20.0] * 3 + [60.0] * 2), 20.0)        # before the sixth it does not
+        self.assertTrue(text.startswith("BFS Voice Convert: stopped before piece 6 of 8, because by the pieces done the time is not enough: the 5 pieces "
+                                        "done took 180 s, the 3 that are left take "), text)
+        self.assertEqual(given_, [200.0, 180.0, 160.0, 140.0, 80.0])
+
+    def test_the_fastest_piece_done_counts_also_when_it_is_not_the_last_one(self):
+        LongRunTest.small(self)
+        given_ = self.paced([50.0, 10.0, 50.0, 10.0, 10.0, 10.0])
+        out, rate, _, took = self.convert(self.bursts(6), max_seconds=150.0)     # judged by the last piece done (50 s) it would not fit
+        self.assertEqual((given_, took), ([150.0, 100.0, 90.0, 40.0, 30.0, 20.0], 140.0))
+
+    def test_two_slow_starts_stop_nothing(self):
+        LongRunTest.small(self)
+        given_ = self.paced([50.0, 50.0, 10.0, 10.0, 10.0, 10.0])               # judged after two pieces it would not fit
+        out, rate, _, took = self.convert(self.bursts(6), max_seconds=150.0)
+        self.assertEqual((given_, took), ([150.0, 100.0, 50.0, 40.0, 30.0, 20.0], 140.0))
+
+    def test_pieces_a_little_faster_than_every_piece_so_far_are_not_stopped(self):
+        LongRunTest.small(self)
+        x = self.bursts(6)
+        given_ = self.paced([30.0, 30.0, 30.0, 25.0, 25.0, 25.0])
+        self.assertGreater(self.needed(x, [30.0] * 3) / V.STOP_PACE, 80.0)       # at the time of the fastest piece so far the rest does not fit into 80 s
+        out, rate, _, took = self.convert(x, max_seconds=170.0)                  # at four fifths of it, it does: the run goes on, and it fits
+        self.assertEqual((given_, took), ([170.0, 140.0, 110.0, 80.0, 55.0, 30.0], 165.0))
+
+    def test_a_run_of_63_pieces_that_fits_into_30_minutes_after_two_slow_pieces_is_not_stopped(self):
+        LongRunTest.small(self)
+        seconds = [40.0, 31.0] + [28.0] * 61                                     # 1779 s in all
+        given_ = self.paced(seconds)
+        out, rate, _, took = self.convert(self.bursts(63), max_seconds=1800.0)
+        self.assertEqual((len(given_), took), (63, 1779.0))
+        self.assertEqual(given_[-1], 1800.0 - sum(seconds[:-1]))
+
+    def test_from_the_eighth_piece_on_the_fastest_piece_counts_at_its_whole_time(self):
+        LongRunTest.small(self)
+        x = self.bursts(12)
+        given_ = self.paced([30.0] * 12)                                         # 360 s in all
+        text = message(self, self.convert, x, max_seconds=340.0)
+        for done in (3, 4, 5, 6):                                                # before the fourth piece to the seventh: at four fifths the rest fits
+            self.assertLessEqual(self.needed(x, [30.0] * done), 340.0 - 30.0 * done, done)
+        need = self.needed(x, [30.0] * 7)
+        self.assertTrue(130.0 < need <= 150.0, need)                            # five pieces at 30 s, the last a little shorter: more than the 130 s left
+        self.assertLessEqual(self.needed(x, [30.0] * 7, pace=V.STOP_PACE), 130.0)      # at four fifths they would have fitted here too
+        self.assertTrue(text.startswith("BFS Voice Convert: stopped before piece 8 of 12, because by the pieces done the time is not enough: the 7 pieces "
+                                        f"done took 210 s, the 5 that are left take {need / 60:.1f} minutes at the time of the fastest of them, and 2.2 of "
+                                        "the 5.66667 minutes (max_minutes) are left. The pieces converted so far are not kept. "), text)
+        self.assertEqual(len(given_), 7)                                         # the eighth piece was not started
+
+    def test_a_sound_of_three_pieces_that_cannot_fit_is_not_stopped_early_and_ends_at_max_minutes(self):
+        LongRunTest.small(self)
+        self.applio.mode("nth:3:hang")
+        x = three_bursts()
+        self.assertEqual(len(V.plan_pieces(x, SR)), 3)
+        started, limits = LongRunTest.clock(self, run_takes=50.0, hangs=3)       # 50 s a piece: after two, 20 s are left for the third
+        self.assertGreater(self.needed(x, [50.0] * 2), 20.0)                     # judged by the two pieces done, the third does not fit
+        text = message(self, self.convert, x, max_seconds=120.0)
+        self.assertEqual(limits, [120.0, 70.0, 20.0])                            # the third piece is started all the same
+        self.assertTrue(text.startswith("BFS Voice Convert: stopped after 2 minutes (max_minutes), at piece 3 of 3. Applio was ended. Its last lines:\n"), text)
+        self.assertEqual((len(self.applio.runs()), len(started)), (3, 3))
+        self.assertTrue(all(program.poll() is not None for program in started))
+        self.assertEqual(self.applio.left_in_temp(), [])
+
+    def test_the_sizes_counted_are_those_handed_to_applio_with_the_sound_before_and_after(self):
+        LongRunTest.small(self)
+        x = self.bursts(5)
+        self.paced([10.0] * 5)
+        pieces = V.plan_pieces(x, SR)
+        sizes = [b - a for a, b in (V.handed(piece, len(x), SR) for piece in pieces)]
+        self.assertNotEqual(sizes, [b - a for a, b in pieces])
+        real, asked = V.least_seconds, []
+
+        def noted(times, done, coming):
+            asked.append((list(times), list(done), list(coming)))
+            return real(times, done, coming)
+
+        with mock.patch.object(V, "least_seconds", noted):
+            self.convert(x, max_seconds=600.0)
+        self.assertEqual(asked, [([10.0] * 3, sizes[:3], sizes[3:]), ([10.0] * 4, sizes[:4], sizes[4:])])    # before the fourth piece and before the fifth
+
+    def test_the_value_named_is_all_pieces_at_the_mean_of_those_done_and_a_quarter_more(self):
+        guess = " This is an estimate from the pieces done: pieces longer than those take longer."
+        ends = lambda times, seconds=1800.0, count=63: str(V.too_slow(seconds, count, times, 100.0, 50.0, 0.8)).split("The pieces converted so far are not kept. ")[1]
+        self.assertEqual(ends([60.0, 30.0, 30.0]), "At the pace so far all 63 pieces take about 42 minutes. Set max_minutes to 53 or more (25% above that) "
+                                                   "and queue again." + guess)    # 40 s a piece, not the 30 s of the fastest
+        self.assertEqual(ends([137.0] * 3), "At the pace so far all 63 pieces take about 144 minutes. Set max_minutes to 180 or more (25% above that) and "
+                                            "queue again." + guess)              # a quarter more is exactly the most there is
+        band = "the most it can be set to, and queue again: that leaves less than 25% to spare." + guess
+        self.assertEqual(ends([140.0] * 3), "At the pace so far all 63 pieces take about 147 minutes. Set max_minutes to 180, " + band)
+        self.assertEqual(ends([171.4] * 3), "At the pace so far all 63 pieces take about 180 minutes. Set max_minutes to 180, " + band)
+        self.assertEqual(ends([172.0] * 3), "At the pace so far all 63 pieces take about 181 minutes, more than max_minutes can be set to (180): convert a "
+                                            "shorter recording.")
+        self.assertEqual(ends([200.0] * 3), "At the pace so far all 63 pieces take about 210 minutes, more than max_minutes can be set to (180): convert a "
+                                            "shorter recording.")
+        self.assertTrue(ends([15.0] * 3, 60.0, 4).startswith("At the pace so far all 4 pieces take about 1 minute. Set max_minutes to 2 or more"))
+        self.assertIn("and 0.8 of the 1 minute (max_minutes) are left.", str(V.too_slow(60.0, 4, [15.0] * 3, 100.0, 50.0, 0.8)))
+        self.assertIn("and 0.8 of the 1.5 minutes (max_minutes) are left.", str(V.too_slow(90.0, 4, [15.0] * 3, 100.0, 50.0, 0.8)))
+
+
+# ================================================================ release 1.133.0, the fix round: Join and the fallbacks
+
+class JoinWordsTest(unittest.TestCase):
+    made_up, NOTE = JoinRestTest.made_up, JoinRestTest.NOTE
+
+    def test_the_word_about_rest_stays_in_the_report_when_the_voice_gain_is_set(self):
+        out, report = V.join_voice(**self.made_up(-20.0), voice_gain_db=3.0)
+        self.assertEqual(report, "BFS Voice Join: The new voice was turned down by 6.5 dB to the level of the voice it replaces, then up by 3 dB (voice_gain_db). "
+                                 + self.NOTE.format(db=20))
+
+    def test_the_tooltip_of_report_says_what_its_row_in_the_doc_says(self):
+        doc = (DOCS / "BFSVoiceJoin.md").read_text(encoding="utf-8")
+        row = next(line for line in doc.splitlines() if line.startswith("| `report` |"))
+        self.assertEqual(row.split("|")[2].strip().replace("`", ""), V.BFSVoiceJoin.OUTPUT_TOOLTIPS[1])
+        self.assertTrue(V.BFSVoiceJoin.OUTPUT_TOOLTIPS[1].endswith("and whether rest held sound where the voice was picked."))
+
+    def test_a_wrong_sound_that_is_silent_where_the_voice_was_picked_is_joined_without_a_word(self):
+        s, more = Scene(), Scene(settings=ALL)                                   # the same sound, and a Pick of it that picked both voices
+        self.assertEqual(V.level_where_picked(more.rest, s.pick["mask"]), 0.0)
+        out, report = s.join(rest=more.rest)                                     # the wrong rest: the other voice is not in it
+        self.assertEqual(report, s.join()[1])                                    # and nothing says so, as the doc tells
+        self.assertFalse(torch.allclose(out, s.join()[0], atol=1e-3))
+        doc = " ".join((DOCS / "BFSVoiceJoin.md").read_text(encoding="utf-8").split())
+        self.assertIn("The node cannot tell every wrong sound. One that is silent where this voice was picked is joined without a word: the `rest` of a "
+                      "BFS Voice Pick that picked more than this one, for example; the voices it picked besides are then missing from the result.", doc)
+
+
+class FallbackInsideTest(unittest.TestCase):
+    def test_the_systems_temp_folder_is_taken_also_when_comfyui_fails_while_it_is_asked(self):
+        def gone():
+            raise RuntimeError("the folder is gone")
+
+        with mock.patch.dict(sys.modules, {"folder_paths": types.SimpleNamespace(get_temp_directory=gone)}), contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(V._temp_root(), tempfile.gettempdir())
+        self.assertEqual(said.getvalue(), "[BFSNodes] Voice nodes: ComfyUI's temp folder could not be asked for (RuntimeError('the folder is gone')); "
+                                          f"the work files go into '{tempfile.gettempdir()}'.\n")
 
 
 if __name__ == "__main__":
