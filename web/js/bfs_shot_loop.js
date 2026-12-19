@@ -17,6 +17,7 @@ import { h, rawH, t, uiLanguage, setUiLanguage, DEFAULTS, MASK_DEFAULTS, VLM_DEF
          MAX_REFS, refList, shotRefNames, MARK_PALETTE, pictureColor, markRegions, AUTO_DEFAULTS } from "./shotloop/common.js";
 import { styles } from "./shotloop/styles.js";
 import { runJob } from "./shotloop/job.js";
+import { queueNextOnce, inWorkflow, panelLife } from "./shotloop/requeue.js";
 // history lengths H3's VAE encodes whole (17k+5); old plans saved 17/34/51, read as the next valid one up
 const historyLen = n => (n = Number(n) || 22) <= 5 ? 5 : 5 + Math.ceil((n - 5) / 17) * 17;
 import { timelineCard } from "./shotloop/view_timeline.js";
@@ -960,19 +961,24 @@ const meta = i => { while (plan.segs.length <= i) plan.segs.push({}); return pla
     const v = vid.value; if (v) v.currentTime = play.frame / plan.fps + 1e-3;
   };
 
-  // ---- queue loop events
-  const onProg = e => { prog.done = e.detail.done; prog.count = e.detail.count; refreshVram(); };
-  const onStatus = e => { if (busy.value || modal.busy) Object.assign(status, e.detail || {}); };
+  // ---- queue loop events. Every panel in the tab hears them: one whose node is not in the workflow on screen (a copy
+  // the frontend made and never added, a node an older frontend left behind in a subgraph) does not answer; when that
+  // cannot be told (null) it answers (shotloop/requeue.js)
+  const here = fn => e => { if (!io.live || io.live() !== false) fn(e); };
+  const showProg = e => { prog.done = e.detail.done; prog.count = e.detail.count; refreshVram(); };
+  const onProg = here(showProg);
+  const onStatus = here(e => { if (busy.value || modal.busy) Object.assign(status, e.detail || {}); });
   let clock = 0;
-  const onVlm = e => { if (e.detail?.video === plan.video) mergeSug(e.detail.segs); };
+  const onVlm = here(e => { if (e.detail?.video === plan.video) mergeSug(e.detail.segs); });
   // prompts the planner's VLM wrote while running (shots that had none): kept in the plan, so they stay the same
-  const onAutoPrompt = e => {
+  const onAutoPrompt = here(e => {
     const d = e.detail; if (d?.video !== plan.video) return;
     const tpl = typeof d.template === "string" && d.template !== (plan.auto_prompt.template || "");
     if (tpl) plan.auto_prompt = { ...plan.auto_prompt, template: d.template };   // the prompt input of the last run
     if (tpl || Object.keys(d.prompts || {}).length) { mergeWritten(d.prompts); save(); }
-  };
-  const onNext = e => { onProg(e); if (plan.run === "queue" && plan.auto_continue) setTimeout(() => app.queuePrompt(0, 1), 300); };
+  });
+  // a shot was stored and more are left: one job for the next shot, whatever the number of panels that hear of it
+  const onNext = here(e => { showProg(e); queueNextOnce(e, { plan, live: io.live, queue: () => app.queuePrompt(0, 1) }); });
   onMounted(() => {
     load(); refreshFiles(); analyze(); progress(); refreshVram(); refreshLoraNodes(); raf = requestAnimationFrame(loop);
     setTimeout(refreshLoraNodes, 1500);   // the planner may be created before the other nodes of a workflow being loaded
@@ -1218,15 +1224,22 @@ app.registerExtension({
     node.addDOMWidget("bfs_shot_planner", "div", host, { serialize: false, hideOnZoom: false });
     wheelToCanvas(host);   // the wheel zooms the canvas over the panel too, except on something that scrolls
     const handle = {};
-    createApp({
-      setup: () => Panel({
-        getPlan: () => planWidget?.value ?? "{}",
-        setPlan: v => { if (planWidget) planWidget.value = v; node.graph?.setDirtyCanvas(true); },
-        expose: o => Object.assign(handle, o),
-        vlmSource: () => vlmSourceOf(node),
-        loraNodes: () => loraNodesIn(app, node),
-      }),
-    }).mount(host);
+    // the panel lives as long as its node: shut down when the node is removed (its listeners and timers with it),
+    // since a workflow loaded again creates the node, and a panel, anew (shotloop/requeue.js)
+    panelLife(node, () => {
+      const panel = createApp({
+        setup: () => Panel({
+          getPlan: () => planWidget?.value ?? "{}",
+          setPlan: v => { if (planWidget) planWidget.value = v; node.graph?.setDirtyCanvas(true); },
+          expose: o => Object.assign(handle, o),
+          vlmSource: () => vlmSourceOf(node),
+          loraNodes: () => loraNodesIn(app, node),
+          live: () => inWorkflow(app, node),
+        }),
+      });
+      panel.mount(host);
+      return () => { for (const k of Object.keys(handle)) delete handle[k]; panel.unmount(); };
+    });
     if (planWidget) {
       planWidget.options = planWidget.options || {};
       planWidget.options.serialize = true;

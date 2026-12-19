@@ -72,6 +72,17 @@ Three run modes:
   the workflow after each shot, so one click still renders the whole video (keep the ComfyUI tab open: the panel
   does the re-queue). *Redo all* regenerates every shot. Changing the plan starts a new run. It resumes from the stored
   shots after a failure, and continuity *head* / *history* needs it: each shot reads the result of the one before.
+  **One job per stored shot (1.133.1):** the panel queues exactly one job when a shot is stored. Before, a browser tab
+  that had loaded the workflow more than once (opened again, another workflow tab and back, undo) kept a panel from
+  every load, each of them queued a job per stored shot, and at the end each surplus job put the whole video together
+  again. Keep the workflow with the planner on screen, in one browser tab. With another workflow on screen this
+  workflow's next shot is not queued: come back and click Queue, the run goes on from the stored shots. (If that
+  other workflow has a planner of its own in the queue loop with auto-queue on, it is that workflow that is queued.)
+  The same goes for a workflow that is loaded again (an undo, for example) in the third of a second after a shot is
+  stored; the browser's console then says that the next shot was not queued.
+  A second tab or device open on the same ComfyUI queues its own job per shot, and so does a second BFS Shot Join
+  that stores shots in the same workflow. Jobs left in the queue once every shot is stored generate nothing, but
+  each one assembles the video again: clear them in ComfyUI's queue.
 - **Auto loop (all shots at once)**: every shot in one queue run, each node runs for every shot before the next node.
   Holds all decoded shots in memory. Continuity *head* / *history* does not work here (all shots are conditioned
   before any is sampled).

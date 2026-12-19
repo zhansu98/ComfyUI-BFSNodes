@@ -6079,3 +6079,170 @@ class ShotLoraStrengthTest(unittest.TestCase):
         self.assertEqual(src.count("plan.segs.splice(i + 1, 0, { ...(plan.segs[i] || {}) });"), 1)
         view = (ROOT / "web/js/shotloop/view_shots.js").read_text(encoding="utf-8")
         self.assertIn('s.lora_strength != null ? bdg("🎚 " + Number(s.lora_strength).toFixed(2), "on",', view)   # 0 shows
+
+
+# ================================================================ 1.133.1: one job per stored shot in the queue loop
+# The panel queued the next shot from every panel in the browser tab, and nothing ever shut a panel down: a workflow
+# loaded again (opened, another workflow tab and back, undo) left the old panel listening, so a tab with seven panels
+# queued seven jobs per stored shot. web/js/shotloop/requeue.js holds the three rules (checked in
+# tests/test_shot_requeue.mjs); _requeue_problems says whether the panel script uses them.
+_REQUEUE_EVENTS = ("bfs-shotloop-progress", "bfs-shotloop-next", "bfs-shotloop-vlm", "bfs-shotloop-autoprompt",
+                   "bfs-shotloop-status")
+
+
+def _requeue_problems(src: str) -> list[str]:
+    """What in the panel script goes against the three rules. The lines that carry them are compared word for word
+    (any other wording has to be looked at again by a person), and the names they use are counted, so a second place
+    that queues through queuePrompt, mounts, or names one of the server's messages is seen. Not seen: a job queued
+    another way (a command, a direct request), and the node's onRemoved replaced after panelLife."""
+    import re
+    src = src.replace("\r\n", "\n")
+    out = []
+    lines = src.split("\n")
+
+    def need(line, why):
+        if lines.count(line) != 1:
+            out.append(why)
+
+    need('import { queueNextOnce, inWorkflow, panelLife } from "./shotloop/requeue.js";', "requeue.js is not imported")
+    # the workflow is queued in one place only, through queueNextOnce, which is called once
+    need("  const onNext = here(e => { showProg(e); queueNextOnce(e, { plan, live: io.live, queue: () => app.queuePrompt(0, 1) }); });",
+         "the next shot is not queued through queueNextOnce alone")
+    if src.count("queuePrompt") != 1 or src.count("queueNextOnce(") != 1:
+        out.append(f"the next shot is not queued through queueNextOnce alone: queuePrompt {src.count('queuePrompt')} "
+                   f"time(s), queueNextOnce( {src.count('queueNextOnce(')} time(s)")
+    # every message of the server goes through here(), which asks io.live
+    need("  const here = fn => e => { if (!io.live || io.live() !== false) fn(e); };",
+         "here() is not the rule: only a panel that is not in the workflow (false) stays silent")
+    heard = re.findall(r'api\.addEventListener\("(bfs-shotloop-[a-z]+)", (\w+)\)', src)
+    if sorted(name for name, _ in heard) != sorted(_REQUEUE_EVENTS) or src.count("bfs-shotloop-") != 2 * len(_REQUEUE_EVENTS):
+        out.append(f"the messages listened to: {sorted(name for name, _ in heard)}, named {src.count('bfs-shotloop-')} time(s)")
+    for _, handler in heard:
+        if not re.search(rf"\n  const {handler} = here\(", src):
+            out.append(f"{handler} answers without asking whether its node is in the workflow")
+    # what is taken off when the panel is shut down: every listener, the animation loop and the interval
+    off = [line for line in lines if line.startswith("  onBeforeUnmount(() => { ")]
+    if len(off) != 1 or src.count("onBeforeUnmount(") != 1:
+        out.append("the panel's shut-down is not one onBeforeUnmount line")
+    else:
+        for name, handler in heard:
+            if f'api.removeEventListener("{name}", {handler});' not in off[0]:
+                out.append(f"a listener is not taken off again when the panel is shut down: {name}")
+        for call in ("cancelAnimationFrame(raf);", "clearInterval(clock);"):
+            if call not in off[0]:
+                out.append(f"not stopped when the panel is shut down: {call}")
+    # the panel is told whether its node is in the workflow, by inWorkflow and nothing else
+    need("          live: () => inWorkflow(app, node),", "the panel is not told whether its node is in the workflow (io.live)")
+    if len(re.findall(r"\blive:", src)) != 2 or src.count("inWorkflow(") != 1:
+        out.append("io.live is given more than once, or inWorkflow is not asked exactly once")
+    # the panel is mounted by panelLife and nowhere else, and what panelLife gets back unmounts it
+    if src.count("createApp(") != 1 or src.count(".mount(") != 1 or src.count("panelLife(") != 1:
+        out.append("the panel is mounted in more than one place")
+    m = re.search(r"\n    panelLife\(node, \(\) => \{\n(.*?)\n    \}\);\n", src, re.S)
+    body = (m.group(1) if m else "").split("\n")
+    if "      const panel = createApp({" not in body or "      panel.mount(host);" not in body:
+        out.append("the panel is not mounted inside panelLife")
+    if not body or body[-1] != "      return () => { for (const k of Object.keys(handle)) delete handle[k]; panel.unmount(); };":
+        out.append("panelLife does not get back what unmounts the panel")
+    return out
+
+
+class PanelRequeueTest(unittest.TestCase):
+    def test_the_panel_follows_the_three_rules(self):
+        self.assertEqual(_requeue_problems(_panel_src()), [])
+
+    def test_the_checks_of_the_rules_pass(self):
+        import shutil
+        import subprocess
+        self.assertTrue((ROOT / "web/js/shotloop/requeue.js").exists())
+        self.assertTrue((ROOT / "tests/test_shot_requeue.mjs").exists())
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed: tests/test_shot_requeue.mjs was not run")
+        out = subprocess.run([node, str(ROOT / "tests/test_shot_requeue.mjs")], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual((out.returncode, out.stdout.strip().splitlines()[-1]), (0, "all ok"), out.stdout + out.stderr)
+        self.assertNotIn("FAIL", out.stdout)
+
+    def test_planted_faults_are_reported(self):
+        src = _panel_src().replace("\r\n", "\n")
+
+        def planted(old, new, said):
+            self.assertEqual(src.count(old), 1, old)
+            problems = _requeue_problems(src.replace(old, new))
+            self.assertTrue(any(said in p for p in problems), (said, problems))
+
+        next_line = "  const onNext = here(e => { showProg(e); queueNextOnce(e, { plan, live: io.live, queue: () => app.queuePrompt(0, 1) }); });"
+        unmount_line = "      return () => { for (const k of Object.keys(handle)) delete handle[k]; panel.unmount(); };"
+        # the line as it was up to 1.133.0: every panel queues by itself
+        planted(next_line, '  const onNext = here(e => { showProg(e); if (plan.run === "queue" && plan.auto_continue) '
+                'setTimeout(() => app.queuePrompt(0, 1), 300); });', "not queued through queueNextOnce alone")
+        # a second place that queues, however it is written; a second call for one message
+        planted("  onMounted(() => {\n", "  const again = () => app.queuePrompt(0, 1);\n  onMounted(() => {\n",
+                "queuePrompt 2 time(s)")
+        planted("  onMounted(() => {\n", "  const again = () => app.queuePrompt.call(app, 0, 1);\n  onMounted(() => {\n",
+                "queuePrompt 2 time(s)")
+        planted(next_line, next_line[:-3] + " queueNextOnce({}, { plan, queue: () => {} }); });", "queueNextOnce( 2 time(s)")
+        # the panel's `live` not handed on (the queued job would not ask again when the wait is over)
+        planted("queueNextOnce(e, { plan, live: io.live, queue:", "queueNextOnce(e, { plan, queue:", "not queued through queueNextOnce alone")
+        # a handler that answers whatever became of its node
+        planted("  const onNext = here(e => {", "  const onNext = (e => {", "onNext answers without asking")
+        planted("  const onProg = here(showProg);", "  const onProg = showProg;", "onProg answers without asking")
+        planted('api.addEventListener("bfs-shotloop-next", onNext);',
+                'api.addEventListener("bfs-shotloop-next", onNext); api.addEventListener("bfs-shotloop-next", e => showProg(e));',
+                "the messages listened to")
+        planted('api.addEventListener("bfs-shotloop-next", onNext);',
+                'api.addEventListener("bfs-shotloop-next", onNext); api.addCustomEventListener("bfs-shotloop-next", onNext);',
+                "the messages listened to")
+        planted('api.addEventListener("bfs-shotloop-next", onNext);', 'api.addEventListener("bfs-shotloop-next", onNext); '
+                'api.addEventListener("bfs-shotloop-done", onNext);', "the messages listened to")
+        planted('api.addEventListener("bfs-shotloop-next", onNext);', 'api.addEventListener("bfs-shotloop-next", onNext); '
+                "api.addEventListener('bfs-shotloop-next', onNext);", "the messages listened to")
+        planted('api.addEventListener("bfs-shotloop-next", onNext);', 'api.addEventListener("bfs-shotloop-next", onNext); '
+                "api.addEventListener(`bfs-shotloop-next`, e => showProg(e));", "the messages listened to")
+        # the counts that keep the two functions to one place each
+        planted("  onMounted(() => {\n", "  const also = () => inWorkflow(app, null);\n  onMounted(() => {\n", "inWorkflow is not asked exactly once")
+        planted("  onMounted(() => {\n", "  const also = n => panelLife(n, () => null);\n  onMounted(() => {\n", "mounted in more than one place")
+        # a panel that is silent when it cannot tell (a run would stop there)
+        planted("if (!io.live || io.live() !== false) fn(e); };", "if (io.live?.()) fn(e); };", "here() is not the rule")
+        planted("          live: () => inWorkflow(app, node),\n", "", "not told whether its node is in the workflow")
+        planted("          live: () => inWorkflow(app, node),\n", "          live: () => inWorkflow(app, node),\n          live: () => true,\n",
+                "io.live is given more than once")
+        # the panel mounted as it was up to 1.133.0: for good, outside panelLife
+        planted("    panelLife(node, () => {\n      const panel = createApp({", "    {\n      const panel = createApp({",
+                "not mounted inside panelLife")
+        planted("      panel.mount(host);\n", "      panel.mount(host);\n      createApp({}).mount(document.body);\n",
+                "mounted in more than one place")
+        # what panelLife gets back does not unmount
+        planted(unmount_line, unmount_line.replace(" panel.unmount();", ""), "does not get back what unmounts the panel")
+        planted(unmount_line, unmount_line.replace("panel.unmount(); };", "() => panel.unmount(); };"),
+                "does not get back what unmounts the panel")
+        # something stays behind after the panel is shut down
+        planted('api.removeEventListener("bfs-shotloop-next", onNext); ', "", "not taken off again")
+        planted("  onBeforeUnmount(() => { cancelAnimationFrame(raf);", "  const never = (() => { cancelAnimationFrame(raf);",
+                "shut-down is not one onBeforeUnmount line")
+        planted("  onBeforeUnmount(() => { cancelAnimationFrame(raf); ", "  onBeforeUnmount(() => { ", "not stopped when the panel is shut down: cancelAnimationFrame")
+        planted(" clearInterval(clock); });", " });", "not stopped when the panel is shut down: clearInterval")
+
+    def test_the_panel_script_as_it_was_is_reported(self):
+        """Red first: the lines of 1.133.0 (kept here, as the script itself no longer has them) fail the check."""
+        src = _panel_src().replace("\r\n", "\n")
+        old = src.replace('import { queueNextOnce, inWorkflow, panelLife } from "./shotloop/requeue.js";\n', "")
+        old = old.replace("  const onNext = here(e => { showProg(e); queueNextOnce(e, { plan, live: io.live, queue: () => app.queuePrompt(0, 1) }); });",
+                          '  const onNext = e => { onProg(e); if (plan.run === "queue" && plan.auto_continue) setTimeout(() => app.queuePrompt(0, 1), 300); };')
+        self.assertNotEqual(old.count("queueNextOnce"), src.count("queueNextOnce"))
+        problems = _requeue_problems(old)
+        self.assertIn("requeue.js is not imported", problems)
+        self.assertTrue(any("not queued through queueNextOnce alone" in p for p in problems), problems)
+        self.assertTrue(any("onNext answers without asking" in p for p in problems), problems)
+
+    def test_the_doc_says_what_changed(self):
+        doc = (ROOT / "web/js/docs/BFSShotPlanner.md").read_text(encoding="utf-8").replace("\r\n", "\n")
+        for said in ("**One job per stored shot (1.133.1):**",
+                     "Keep the workflow with the planner on screen, in one browser tab",
+                     "With another workflow on screen this workflow's next shot is not queued",
+                     "it is that workflow that is queued",
+                     "the browser's console then says that the next shot was not queued",
+                     "A second tab or device open on the same ComfyUI queues its own job per shot, and so does a second BFS Shot Join",
+                     "each surplus job put the whole video together again"):
+            self.assertIn(said, " ".join(doc.split()), said)
+        self.assertIn('version = "1.133.1"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))

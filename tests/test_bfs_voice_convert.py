@@ -1836,7 +1836,7 @@ class RegistrationTest(unittest.TestCase):
         self.assertNotIn("try:", block)
 
     def test_the_version(self):
-        self.assertIn('version = "1.133.0"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('version = "1.133.1"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     def test_the_module_offers_exactly_these_nodes(self):
         self.assertEqual(set(V.NODE_CLASS_MAPPINGS), set(NODES))
@@ -4875,10 +4875,10 @@ class MoreWordsTest(unittest.TestCase):
         self.assertEqual(os.path.basename(V.applio_env({}, os.path.join("somewhere", "applio"))["APPLIO_CONFIG_DIR"]), "applio-config")
 
     def test_the_version_is_the_one_of_this_release_in_all_three_test_files(self):
-        self.assertIn('version = "1.133.0"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('version = "1.133.1"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         for name in ("test_bfs_voice_tone.py", "test_bfs_voice_dataset.py"):
             text = (ROOT / "tests" / name).read_text(encoding="utf-8")
-            self.assertIn('version = "1.133.0"', text, name)
+            self.assertIn('version = "1.133.1"', text, name)
             self.assertNotIn('version = "1.132.0"', text, name)
 
 
